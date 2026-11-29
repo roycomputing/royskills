@@ -106,7 +106,7 @@ PYTHON
 
 case "${ROYCOMPUTING_IS_HOST:-}" in
   true) kind="host computer" ;;
-  false) kind="container" ;;
+  false) kind="workspace" ;;
   *) kind="machine" ;;
 esac
 target="RoyComputing $kind '$(hostname)'"
@@ -143,8 +143,8 @@ fi
 
 message "Starting the Tailscale service on the $target."
 if ! "${as_root[@]}" systemctl enable --now tailscaled; then
-  if [[ $kind == container && ! -c /dev/net/tun ]]; then
-    message 'This container is missing /dev/net/tun. Ask the host administrator to enable it for this container.' >&2
+  if [[ $kind == workspace && ! -c /dev/net/tun ]]; then
+    message 'This workspace is missing /dev/net/tun. Ask the host administrator to enable it for this workspace.' >&2
   fi
   message 'For details about the service, run' 'sudo systemctl status tailscaled' >&2
   exit 1

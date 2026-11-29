@@ -106,8 +106,8 @@ PYTHON
 
 case "${ROYCOMPUTING_IS_HOST:-}" in
   true) kind="computer" ;;
-  false) kind="container" ;;
-  *) message 'Open this skill from the Computer or Container dashboard so it can find your SSH address.' >&2; exit 1 ;;
+  false) kind="workspace" ;;
+  *) message 'Open this skill from the Computer or Workspace dashboard so it can find your SSH address.' >&2; exit 1 ;;
 esac
 
 confirm "Install Rex Server on this $kind?" "" \
@@ -131,7 +131,7 @@ else
     jq -er '.ssh | select(.type == "proxy" and .bind == "host" and .connect == "tcp:127.0.0.1:22")
       | .listen | capture("^tcp:0[.]0[.]0[.]0:(?<port>[0-9]{1,5})$").port | tonumber
       | select(. >= 1 and . <= 65535 and . != 2999)'); then
-    message "Could not find this container's forwarded SSH port. Check that its SSH proxy is available and run this skill again." >&2
+    message "Could not find this workspace's forwarded SSH port. Check that its SSH proxy is available and run this skill again." >&2
     exit 1
   fi
 fi

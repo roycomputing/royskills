@@ -106,7 +106,7 @@ PYTHON
 
 case "${ROYCOMPUTING_IS_HOST:-}" in
   true) kind="host computer" ;;
-  false) kind="container" ;;
+  false) kind="workspace" ;;
   *) kind="machine" ;;
 esac
 target="RoyComputing $kind '$(hostname)'"
