@@ -225,9 +225,18 @@ configure_caddy() (
   site=/etc/caddy/roycomputing/hermes.caddy
   [[ -f $main ]] || fail "Could not find Caddy’s service configuration at $main."
   install -d -m 755 /etc/caddy/roycomputing "$socket_dir"
+  # Host provisioning can create the parent as root:root 0700. Give only Caddy
+  # permission to traverse it to reach its socket, without granting directory listing.
+  # Ubuntu's external test -x can miss access granted by a named-user ACL.
+  if ! sudo -u caddy sh -c 'cd "$1"' sh "${socket_dir%/*}" 2>/dev/null; then
+    if ! command -v setfacl >/dev/null; then
+      DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends acl
+    fi
+    setfacl -m u:caddy:--x "${socket_dir%/*}"
+  fi
   scratch=$(mktemp -d /etc/caddy/.hermes-XXXXXXXX)
   trap 'rm -rf -- "$scratch"' EXIT
-  cat > "$scratch/site" <<EOF
+  cat > "$scratch/https" <<EOF
 # Managed by the RoyComputing Hermes Agent skill.
 https://$ip {
 	tls {
@@ -236,6 +245,22 @@ https://$ip {
 			profile shortlived
 		}
 	}
+EOF
+  # Hermes loads some Chat assets from /assets/ even when served under a prefix.
+  cat > "$scratch/chat-assets" <<'EOF'
+	@hermesAssets {
+		method GET HEAD
+		path_regexp asset ^/assets/([A-Za-z0-9_-][A-Za-z0-9._-]*[.](js|css))$
+		header Referer https://{hostport}/hermes/*
+		header_regexp dashboard Referer ^https://[^/]+/hermes/([A-Za-z][A-Za-z0-9-]{0,62})/
+	}
+	handle @hermesAssets {
+		header Cache-Control no-store
+		header Vary Referer
+		redir * /hermes/{re.dashboard.1}/assets/{re.asset.1} 307
+	}
+EOF
+  cat > "$scratch/workspace" <<EOF
 	@workspace path_regexp workspace ^/hermes/([A-Za-z][A-Za-z0-9-]{0,62})/
 	handle @workspace {
 		uri strip_prefix /hermes/{re.workspace.1}
@@ -246,8 +271,12 @@ https://$ip {
 	respond 404
 }
 EOF
+  cat "$scratch/https" "$scratch/chat-assets" "$scratch/workspace" > "$scratch/site"
   if [[ -e $site ]] && ! cmp -s "$scratch/site" "$site"; then
-    fail "The Hermes site file $site already contains different settings. Review it before running setup again."
+    cat "$scratch/https" "$scratch/workspace" > "$scratch/previous-site"
+    cmp -s "$scratch/previous-site" "$site" ||
+      fail "The Hermes site file $site already contains different settings. Review it before running setup again."
+    cp -p "$site" "$scratch/backup-site"
   fi
   cp -p "$main" "$scratch/original"
   new_site=false
@@ -255,13 +284,15 @@ EOF
   # shellcheck disable=SC2329 # Invoked by the EXIT trap on validation or reload failure.
   restore() {
     if [[ $changed_main == true ]]; then cp -p "$scratch/original" "$main"; fi
+    if [[ -f $scratch/backup-site ]]; then mv -fT "$scratch/backup-site" "$site"; fi
     if [[ $new_site == true ]]; then rm -f "$site"; fi
     rm -rf -- "$scratch"
   }
   trap 'restore' EXIT
-  if [[ ! -e $site ]]; then
-    new_site=true
-    install -m 644 "$scratch/site" "$site"
+  if [[ ! -e $site || -f $scratch/backup-site ]]; then
+    if [[ ! -e $site ]]; then new_site=true; fi
+    chmod 644 "$scratch/site"
+    mv -fT "$scratch/site" "$site"
   fi
   if ! grep -Fxq "import $site" "$main"; then
     # Place the candidate next to Caddyfile so existing relative imports still resolve.
@@ -357,6 +388,14 @@ else
     bind=host "listen=unix:$socket" connect=tcp:127.0.0.1:9119 "gid=$gid" mode=0660
 fi
 
+stage='checking the workspace connection from Caddy'
+echo 'Hermes is answering inside the workspace. Checking the host proxy socket…'
+socket_code=$(sudo -u caddy curl -sS --noproxy '*' --unix-socket "$socket" --max-time 4 \
+  --retry 3 --retry-delay 1 --retry-connrefused -o /dev/null -w '%{http_code}' \
+  -H "Host: $ip" http://localhost/api/auth/me) ||
+  fail "Hermes answered inside $workspace, but the caddy user could not reach its socket. Check the path on the computer with: sudo namei -l $socket"
+[[ $socket_code == 401 ]] || fail "The workspace socket returned HTTP $socket_code. Expected HTTP 401 from Hermes for a signed-out request."
+
 stage='checking the public dashboard'
 echo 'Checking HTTPS and your dashboard login. The first certificate may take a few minutes…'
 ready=false
@@ -365,7 +404,14 @@ for ((attempt=0; attempt<60; attempt++)); do
   if [[ $code == 401 ]]; then ready=true; break; fi
   sleep 2
 done
-[[ $ready == true ]] || fail "The protected dashboard did not answer at $url. Check that the computer accepts public connections on ports 80 and 443. For Caddy’s certificate messages, run: sudo journalctl -u caddy -n 40"
+if [[ $ready != true ]]; then
+  if [[ $code == 000 ]]; then
+    # Show curl's TLS or connection error once, after the quiet certificate retries.
+    curl -sS --max-time 4 -o /dev/null "${url}api/auth/me" || true
+    fail "The workspace socket is working, but HTTPS did not complete at $url. Check ports 80 and 443 and the certificate messages: sudo journalctl -u caddy -n 40"
+  fi
+  fail "The workspace socket is working, but Caddy returned HTTP $code at ${url}api/auth/me. Expected HTTP 401. Check: sudo journalctl -u caddy -n 40"
+fi
 guest cat "$login" | curl -fsS --max-time 15 --json @- "${url}auth/password-login" | jq -e '.ok == true' >/dev/null ||
   fail 'HTTPS is ready, but Hermes did not accept the saved dashboard login. Check the dashboard credentials in the workspace.'
 
