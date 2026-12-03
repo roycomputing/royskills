@@ -128,7 +128,8 @@ PYTHON
 }
 
 [[ ${ROYCOMPUTING_IS_HOST:-} == true ]] || fail 'Open Hermes Agent from the workspace dashboard. Setup runs on the computer that owns the workspace.'
-[[ $# == 1 ]] || fail 'The workspace name is missing. Reopen this skill from the workspace dashboard.'
+[[ $# == 1 || ( $# == 2 && ( $2 == --session || $2 == --setup ) ) ]] ||
+  fail 'The workspace name is missing. Reopen this skill from the workspace dashboard.'
 workspace=$(python3 -c '
 import json, re, sys
 name = json.loads(sys.argv[1])["workspaceName"]
@@ -141,8 +142,32 @@ ip=$(python3 -c 'from ipaddress import IPv4Address; import sys; print(IPv4Addres
 url="https://$ip/hermes/$workspace/"
 target="local:$workspace"
 
-if (( EUID != 0 )); then
-  exec sudo --preserve-env=ROYCOMPUTING_IS_HOST,ROYCOMPUTING_IPV4 -- bash "$0" "$@"
+# The SSH tab is disposable. Keep the installer and its interactive prompts in
+# one host-side terminal per workspace, and reattach on the next tile launch.
+if [[ $# == 1 && -t 0 && -t 1 && -t 2 && ${TERM:-dumb} != dumb ]]; then
+  exec env -u TMUX tmux -L roy-hermes-setup -f /dev/null new-session -A -s "$workspace" -c "$PWD" \
+    -e "ROYCOMPUTING_IS_HOST=true" -e "ROYCOMPUTING_IPV4=$ip" bash "$0" "$1" --session
+fi
+
+if [[ ${2:-} != --setup ]]; then
+  lock=/run/lock/roycomputing-hermes-$workspace.lock
+  # Older versions used the same file for workspace "caddy" and host configuration.
+  if [[ $workspace == caddy ]]; then lock=/run/lock/roycomputing-hermes.workspace-caddy.lock; fi
+  installer=(flock --nonblock --conflict-exit-code 75 --close "$lock" bash "$0" "$1" --setup)
+  if (( EUID != 0 )); then
+    installer=(sudo '--preserve-env=ROYCOMPUTING_IS_HOST,ROYCOMPUTING_IPV4' -- "${installer[@]}")
+  fi
+  status=0
+  "${installer[@]}" || status=$?
+  if (( status == 75 )); then
+    message 'Setup is busy' "An earlier Hermes setup still holds this workspace’s lock. On the host, run: sudo fuser -v $lock" >&2
+  fi
+  if [[ ${2:-} == --session ]]; then
+    # Keep the result readable until the last tab closes or the user presses Enter.
+    tmux set-option -t "$workspace:" destroy-unattached on
+    read -r -p 'Press Enter to return to the computer terminal. ' || true
+  fi
+  exit "$status"
 fi
 guest() { incus exec "$target" --project default -T --cwd /home/roy -- "$@"; }
 guest true || fail "Could not reach $workspace. Start the workspace from the dashboard, then try again."
@@ -151,13 +176,12 @@ if [[ $widgets == true ]]; then printf '\033[2J\033[H'; fi
 choose 'Yes, set up Hermes' 'No, cancel' no "RoySkill · Hermes Agent" "" \
   "Set up Hermes in workspace $workspace on computer $ip?" \
   'You can sign in to a model provider here. Caddy will serve your dashboard over HTTPS.' "" \
-  "Dashboard: $url" 'Anyone with the dashboard login can use your agent.' || {
+  "Dashboard: $url" 'Anyone with the dashboard login can use your agent.' \
+  'You can close this tab during setup. Open the Hermes Agent tile again to continue.' || {
   status=$?
   case $status in 3|130) message 'Setup cancelled.'; exit 0 ;; *) exit "$status" ;; esac
 }
 
-exec 9>"/run/lock/roycomputing-hermes-$workspace.lock"
-flock -n 9 || fail 'Hermes setup is already open for this workspace. Finish it in the other terminal.'
 stage='installing Hermes in the workspace'
 trap 'message "Setup stopped while $stage." "Check the message above, then launch this skill again." >&2' ERR
 
@@ -199,9 +223,6 @@ message "3. Set up HTTPS on $ip" 'Caddy will request a certificate for this comp
 socket_dir=/var/lib/roycomputing/hermes
 socket="$socket_dir/$workspace.sock"
 configure_caddy() (
-  # Other workspaces on this computer share this package, config and certificate.
-  exec 8>/run/lock/roycomputing-hermes-caddy.lock
-  flock 8
   version=$(caddy version 2>/dev/null | awk '{print $1}') || version=''
   if [[ -z $version ]] || ! dpkg --compare-versions "${version#v}" ge 2.11.0; then
     echo 'Installing a current stable Caddy with support for public IP certificates…'
@@ -316,7 +337,12 @@ EOF
   fi
   trap 'rm -rf -- "$scratch"' EXIT
 )
-configure_caddy
+(
+  # Serialize host configuration without passing its lock to package scripts or services.
+  exec 8>/run/lock/roycomputing-hermes-caddy.lock
+  flock 8
+  configure_caddy 8>&-
+)
 
 stage='starting the password-protected dashboard'
 message '4. Start the dashboard' 'Hermes will run as a workspace service. Setup checks the password and the public HTTPS address before showing your login.'
@@ -361,8 +387,9 @@ EOF
 guest systemctl daemon-reload
 guest systemctl enable "$service"
 guest systemctl restart "$service"
-echo 'Waiting for Hermes to require a password…'
-guest curl --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 -fsS \
+message 'Waiting for Hermes to start…' \
+  'Setup will keep checking until the dashboard is ready for you to sign in.'
+guest curl --retry 30 --retry-connrefused --retry-delay 2 --max-time 5 -fs \
   -H "Host: $ip" http://127.0.0.1:9119/api/status |
   jq -e '.auth_required == true and (.auth_providers | index("basic") != null)' >/dev/null ||
   fail "Hermes is not ready for password sign-in. In the workspace terminal, run: sudo journalctl -u $service -n 40"
@@ -389,19 +416,21 @@ else
 fi
 
 stage='checking the workspace connection from Caddy'
-echo 'Hermes is answering inside the workspace. Checking the host proxy socket…'
-socket_code=$(sudo -u caddy curl -sS --noproxy '*' --unix-socket "$socket" --max-time 4 \
+echo 'Hermes is ready inside your workspace. Checking that your computer can reach it…'
+socket_code=$(sudo -u caddy curl -s --noproxy '*' --unix-socket "$socket" --max-time 4 \
   --retry 3 --retry-delay 1 --retry-connrefused -o /dev/null -w '%{http_code}' \
   -H "Host: $ip" http://localhost/api/auth/me) ||
   fail "Hermes answered inside $workspace, but the caddy user could not reach its socket. Check the path on the computer with: sudo namei -l $socket"
 [[ $socket_code == 401 ]] || fail "The workspace socket returned HTTP $socket_code. Expected HTTP 401 from Hermes for a signed-out request."
 
 stage='checking the public dashboard'
-echo 'Checking HTTPS and your dashboard login. The first certificate may take a few minutes…'
+message 'Waiting for your secure dashboard connection…' \
+  'The first HTTPS certificate can take a few minutes. You can leave this terminal open while setup checks.'
 ready=false
 for ((attempt=0; attempt<60; attempt++)); do
   code=$(curl -s --max-time 4 -o /dev/null -w '%{http_code}' "${url}api/auth/me") || code=000
   if [[ $code == 401 ]]; then ready=true; break; fi
+  if (( attempt == 9 )); then echo 'Still waiting for the dashboard to answer over HTTPS. Setup is retrying automatically…'; fi
   sleep 2
 done
 if [[ $ready != true ]]; then
