@@ -2,8 +2,130 @@
 set -euo pipefail
 umask 022
 
-fail() { printf '\n%s\n' "$*" >&2; exit 1; }
-step() { printf '\n── %s ──\n' "$*"; }
+# Older hosts and redirected sessions can still use the original text prompts.
+widgets=false
+if [[ -t 0 && -t 1 && -t 2 && ${TERM:-dumb} != dumb ]] &&
+   /usr/bin/python3 -c 'from rich.panel import Panel; from textual.widgets import Button' 2>/dev/null; then
+  widgets=true
+fi
+
+message() {
+  if [[ $widgets == false ]]; then
+    printf '\n%s\n' "$1"
+    shift
+    printf '%s\n' "$@"
+    return
+  fi
+  /usr/bin/python3 - "$@" <<'PYTHON'
+import sys
+
+from rich.console import Console
+from rich.padding import Padding
+from rich.panel import Panel
+from rich.text import Text
+
+body = Text(sys.argv[1], style="bold")
+for line in sys.argv[2:]:
+    body.append("\n" + line, style="not bold")
+panel = Panel(body, title="RoySkill · Hermes Agent", style="white on #17466a")
+Console().print(Padding(panel, (1, 1)))
+PYTHON
+}
+
+fail() { message 'Setup stopped' "$*" >&2; exit 1; }
+
+# Return 0 for the first button, 3 for the second, and a distinct status on cancellation.
+choose() {
+  local first=$1 second=$2 default=$3 answer
+  shift 3
+  if [[ $widgets == false ]]; then
+    printf '%s\n' "$@" >&2
+    local first_key=${first,,} second_key=${second,,}
+    first_key=${first_key%%[ ,]*}
+    second_key=${second_key%%[ ,]*}
+    while read -r -p "$first / $second [$default]: " answer; do
+      answer=${answer,,}
+      case ${answer:-$default} in
+        "${first_key:0:1}"|"$first_key"|"${first,,}") return 0 ;;
+        "${second_key:0:1}"|"$second_key"|"${second,,}") return 3 ;;
+      esac
+      printf 'Choose %s or %s.\n' "$first" "$second" >&2
+    done
+    return 1
+  fi
+
+  # Keep stdin attached to the terminal for Textual, then hand it back to Hermes.
+  /usr/bin/python3 /dev/fd/3 "$first" "$second" "$default" "$@" 3<<'PYTHON'
+import os
+import select
+import sys
+import termios
+import time
+import tty
+
+from textual.app import App
+from textual.containers import Horizontal, Vertical
+from textual.widgets import Button, Static
+
+first, second, default, *lines = sys.argv[1:]
+
+
+class Choice(App[str]):
+    AUTO_FOCUS = "#first" if first.lower().startswith(default) else "#second"
+    BINDINGS = [
+        ("left", "focus('first')", first),
+        ("right", "focus('second')", second),
+        ("up", "focus('first')", first),
+        ("down", "focus('second')", second),
+        ("escape", "quit", "Cancel"),
+        ("ctrl+c", "quit", "Cancel"),
+    ]
+    CSS = """
+    Screen { height: auto; background: transparent; }
+    Static { height: auto; padding: 1 2; margin: 0 1; background: #17466a; color: white; }
+    #actions { dock: bottom; height: auto; margin: 0 1; }
+    Button { width: 1fr; min-width: 0; }
+    Vertical#actions Button { width: 100%; }
+    Button:focus { background: #17659a; text-style: bold reverse; }
+    """
+
+    def compose(self):
+        yield Static("\n".join([*lines, "", "Click a button, or use the arrow keys and press Enter."]), markup=False)
+        # Stack the buttons if either label would be clipped side by side.
+        layout = Vertical if os.get_terminal_size().columns < 2 * max(len(first), len(second)) + 8 else Horizontal
+        with layout(id="actions"):
+            yield Button(first, id="first")
+            yield Button(second, id="second")
+
+    def on_button_pressed(self, event: Button.Pressed):
+        self.exit(event.button.id)
+
+
+fd = sys.stdin.fileno()
+original = termios.tcgetattr(fd)
+try:
+    tty.setcbreak(fd, termios.TCSANOW)
+    app = Choice()
+    answer = app.run(inline=True, inline_no_clear=True)
+    # Wait for the terminal to process mouse-off. Pending click reports must not reach
+    # the next interactive command. This is the same handoff used by the other skills.
+    sys.stderr.write("\x1b[5n")
+    sys.stderr.flush()
+    deadline = time.monotonic() + 2
+    tail = b""
+    while not tail.endswith(b"\x1b[0n"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            break
+        byte = os.read(fd, 1)
+        if not byte:
+            break
+        tail = tail[-3:] + byte
+finally:
+    termios.tcsetattr(fd, termios.TCSANOW, original)
+sys.exit(app.return_code or {"first": 0, "second": 3, None: 130}[answer])
+PYTHON
+}
 
 [[ ${ROYCOMPUTING_IS_HOST:-} == true ]] || fail 'Open Hermes Agent from the workspace dashboard. Setup runs on the computer that owns the workspace.'
 [[ $# == 1 ]] || fail 'The workspace name is missing. Reopen this skill from the workspace dashboard.'
@@ -25,20 +147,21 @@ fi
 guest() { incus exec "$target" --project default -T --cwd /home/roy -- "$@"; }
 guest true || fail "Could not reach $workspace. Start the workspace from the dashboard, then try again."
 
-step 'Hermes Agent setup'
-printf '%s\n' "Install Hermes in workspace $workspace on computer $ip?" \
-  'You can choose a model provider and sign in with Hermes in this terminal.' \
-  'Setup will configure Caddy on the computer for HTTPS and set a dashboard username and password.' \
-  "Dashboard: $url" 'Anyone with the dashboard login can use your agent.'
-read -r -p 'Continue? [y/N] ' answer || exit 1
-case ${answer,,} in y|yes) ;; *) echo 'Setup cancelled.'; exit 0 ;; esac
+if [[ $widgets == true ]]; then printf '\033[2J\033[H'; fi
+choose 'Yes, set up Hermes' 'No, cancel' no "RoySkill · Hermes Agent" "" \
+  "Set up Hermes in workspace $workspace on computer $ip?" \
+  'You can sign in to a model provider here. Caddy will serve your dashboard over HTTPS.' "" \
+  "Dashboard: $url" 'Anyone with the dashboard login can use your agent.' || {
+  status=$?
+  case $status in 3|130) message 'Setup cancelled.'; exit 0 ;; *) exit "$status" ;; esac
+}
 
 exec 9>"/run/lock/roycomputing-hermes-$workspace.lock"
 flock -n 9 || fail 'Hermes setup is already open for this workspace. Finish it in the other terminal.'
 stage='installing Hermes in the workspace'
-trap 'printf "\nSetup stopped while %s. Check the message above, then launch this skill again.\n" "$stage" >&2' ERR
+trap 'message "Setup stopped while $stage." "Check the message above, then launch this skill again." >&2' ERR
 
-step '1. Install Hermes in the workspace'
+message "1. Install Hermes in $workspace" 'Setup will use your existing Hermes installation or install the stable release.'
 hermes=/home/roy/.local/bin/hermes
 if ! guest test -x "$hermes"; then
   guest sudo -Hu roy bash -se <<'INSTALL'
@@ -52,26 +175,27 @@ fi
 guest sudo -Hu roy "$hermes" dashboard password --help >/dev/null ||
   fail 'This Hermes installation needs an update. Run hermes update as roy in the workspace, then launch setup again.'
 
-step '2. Connect your model subscription'
 while true; do
-  printf '%s\n' 'Choose your provider in the Hermes menu and follow its sign-in instructions.' \
-    'If it gives you a link or device code, open the link in your own browser. Then choose a model.'
-  if ! incus exec "$target" --project default -t --cwd /home/roy/workspace -- sudo -Hu roy "$hermes" model; then
-    echo 'Hermes did not finish provider sign-in. You can try again or finish the dashboard without it.'
+  message '2. Connect your model subscription' \
+    'Choose your provider in the Hermes menu. If it gives you a link or device code, open the link in your own browser. Then choose a model.'
+  if incus exec "$target" --project default -t --cwd /home/roy/workspace -- sudo -Hu roy "$hermes" model; then
+    # The picker can also return success after the user backs out of a provider flow.
+    provider_message='You can finish setup now and change your provider later with hermes model.'
+    continue_label='Continue to dashboard setup'
+  else
+    provider_message='Hermes did not finish signing in. You can try again now or connect your provider later.'
+    continue_label='Continue without signing in'
   fi
-  # The picker can also return success after the user backs out of a provider flow.
-  while read -r -p 'Press Enter to continue dashboard setup (even without signing in), or type R to retry sign-in: ' answer; do
-    case ${answer,,} in
-      r|retry) continue 2 ;;
-      ''|c|continue) break 2 ;;
-      *) echo 'Please choose Retry or Continue.' ;;
-    esac
-  done
-  exit 1  # Terminal closed.
+  if choose "$continue_label" 'Retry sign-in' continue 'Model provider sign-in' "" "$provider_message"; then
+    break
+  else
+    status=$?
+    [[ $status == 3 ]] || exit "$status"
+  fi
 done
 
 stage='configuring HTTPS on the computer'
-step '3. Set up HTTPS on the computer'
+message "3. Set up HTTPS on $ip" 'Caddy will request a certificate for this computer and forward dashboard traffic to the workspace.'
 socket_dir=/var/lib/roycomputing/hermes
 socket="$socket_dir/$workspace.sock"
 configure_caddy() (
@@ -164,7 +288,7 @@ EOF
 configure_caddy
 
 stage='starting the password-protected dashboard'
-step '4. Start the dashboard and check its login'
+message '4. Start the dashboard' 'Hermes will run as a workspace service. Setup checks the password and the public HTTPS address before showing your login.'
 service=roycomputing-hermes.service
 if ! guest systemctl is-active --quiet "$service" && [[ -n $(guest ss -H -ltn 'sport = :9119') ]]; then
   fail "Another program is using dashboard port 9119 in $workspace. Stop it before running setup again."
@@ -245,11 +369,9 @@ done
 guest cat "$login" | curl -fsS --max-time 15 --json @- "${url}auth/password-login" | jq -e '.ok == true' >/dev/null ||
   fail 'HTTPS is ready, but Hermes did not accept the saved dashboard login. Check the dashboard credentials in the workspace.'
 
-step 'Your Hermes dashboard is ready'
+message 'Your Hermes dashboard is ready' 'Open the URL below in your browser and sign in. Save these details in your password manager.'
 printf 'URL:      %s\n' "$url"
 guest jq -r '"Username: " + .username, "Password: " + .password' "$login"
-echo
-printf '%s\n' 'Copy these details to your password manager and open the URL in your browser.' \
-  'You can close this terminal. The dashboard starts again whenever the workspace starts.' \
+message 'You can close this terminal.' 'The dashboard starts again whenever the workspace starts.' \
   'To set up or change your model later, open the workspace terminal and run: hermes model' \
   "To stop the dashboard, run in the workspace: sudo systemctl disable --now $service"
