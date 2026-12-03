@@ -18,7 +18,7 @@ from rich.text import Text
 body = "\n".join(sys.argv[1:])
 console = Console()
 if console.is_terminal and not console.is_dumb_terminal:
-    panel = Panel(Text(body), title="RoySkill · Claude Code", style="white on #17466a")
+    panel = Panel(Text(body), title="RoySkill · Claude Code remote", style="white on #17466a")
     console.print(Padding(panel, (1, 1)))
 else:
     print(body)
@@ -116,17 +116,22 @@ if ! command -v claude >/dev/null; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
-if ! command -v claude >/dev/null; then
-  confirm "Install Claude Code on the $target?" "" \
-    "Claude Code is a coding assistant you can talk to in this terminal." \
-    "Yes downloads Anthropic's official installer and installs Claude Code for your user. Then we'll help you sign in with your Claude subscription." "" \
-    "Click Yes to continue or No to leave. You can also use Left and Right, then Enter." || {
-    status=$?
-    if (( status != 3 )); then exit "$status"; fi
-    message 'Installation cancelled.'
-    exit 0
-  }
+confirm "Set up Claude Code Remote Control on the $target?" "" \
+  "Use Claude from your browser or phone while it works in ~/workspace here. We'll install Claude Code if needed and help you sign in with your Claude subscription." "" \
+  "The server keeps running when you close this terminal. If Claude asks you to trust the folder or enable Remote Control, review its questions in the console." "" \
+  "Click Yes to continue or No to leave. You can also use Left and Right, then Enter." || {
+  status=$?
+  if (( status != 3 )); then exit "$status"; fi
+  message 'Setup cancelled.'
+  exit 0
+}
 
+if ! command -v tmux >/dev/null; then
+  message 'This workspace needs tmux to keep Remote Control running. Install it with "sudo apt install tmux", then run this skill again.' >&2
+  exit 1
+fi
+
+if ! command -v claude >/dev/null; then
   message 'Installing Claude Code. Keep this terminal open.'
   installer=$(mktemp)
   trap 'rm -f -- "$installer"' EXIT
@@ -177,6 +182,75 @@ if ! subscription_signed_in; then
   fi
 fi
 
-message "Opening Claude Code on the $target." \
-  "When you see its prompt, type a question and press Enter. Type /exit to return to this terminal."
-exec claude
+# A private tmux server gives Claude a real terminal for trust and Remote Control consent.
+# Use the same session on every launch, independently of the user's other tmux sessions.
+mux=(tmux -L roy-claude-remote -f /dev/null)
+project="$HOME/workspace"
+name="RoyComputing · $(hostname)"
+server=("$(command -v claude)" remote-control --name "$name")
+mkdir -p -- "$project"
+
+if "${mux[@]}" has-session -t remote 2>/dev/null; then
+  if [[ $("${mux[@]}" display-message -p -t remote '#{pane_dead}') == 1 ]]; then
+    message 'Retrying the Remote Control server.'
+    "${mux[@]}" respawn-pane -t remote -c "$project" "${server[@]}"
+  else
+    message 'Found your existing Remote Control console.'
+  fi
+else
+  message "Starting Remote Control in $project."
+  if ! "${mux[@]}" new-session -d -s remote -c "$project" "${server[@]}" \; \
+      set-option -w -t remote remain-on-exit on \; \
+      set-option -t remote 'status-format[0]' ' Ctrl+B then D: leave running | Ctrl+C: stop Claude'; then
+    # Another launch may have created the named session first.
+    "${mux[@]}" has-session -t remote 2>/dev/null || {
+      message "Couldn't start the Remote Control console. Check the tmux error above and try again." >&2
+      exit 1
+    }
+  fi
+fi
+
+check_server() {
+  local dead
+  if ! dead=$("${mux[@]}" display-message -p -t remote '#{pane_dead}') || [[ -z $dead ]]; then
+    message 'The Remote Control console has closed. Run this skill again to start it.'
+    exit 1
+  fi
+  if [[ $dead == 1 ]]; then
+    "${mux[@]}" capture-pane -pJ -S -100 -t remote | awk 'NF' >&2
+    message 'Claude Code Remote Control stopped. Check its message above, then run this skill again.' >&2
+    exit 1
+  fi
+}
+
+session_url() {
+  "${mux[@]}" capture-pane -pJ -t remote |
+    sed -nE 's#.*(https://claude\.ai/code[/?][a-zA-Z0-9_?&=./%-]+).*#\1#p' | tail -n 1
+}
+
+# Claude prints its session link once registered. Give it a moment before opening
+# the console for any first-run questions. Leave the user's consent to Claude.
+for ((attempt=0; attempt<12; attempt++)); do
+  check_server
+  url=$(session_url)
+  if [[ -n $url ]]; then break; fi
+  sleep 0.25
+done
+
+if [[ -z $url ]]; then
+  message "Opening Claude's console. Answer any setup questions there and open the session link when it appears." \
+    'You can then close this tab, or press Ctrl+B, release, then D to return to the shell and leave Claude running.'
+  TMUX= "${mux[@]}" attach-session -t remote
+  check_server
+  url=$(session_url)
+fi
+
+if [[ -n $url ]]; then
+  message 'Remote Control is ready. Open this link on your computer or phone:'
+  printf '%s\n' "$url"
+else
+  message 'You left the console running in the background. If setup is still waiting for an answer, run this skill again to reopen it.'
+fi
+message "Find the session at https://claude.ai/code or under Code in the Claude mobile app. Sign in with the same account and select $name." \
+  'You can close this terminal. After a workspace restart, run this skill again.' \
+  'To stop the server, run: tmux -L roy-claude-remote kill-session -t remote'
