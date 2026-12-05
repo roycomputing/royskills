@@ -118,7 +118,8 @@ fi
 
 confirm "Set up Claude Code Remote Control on the $target?" "" \
   "Use Claude from your browser or phone while it works in ~/workspace here. We'll install Claude Code if needed and help you sign in with your Claude subscription." "" \
-  "The server keeps running when you close this terminal. If Claude asks you to trust the folder or enable Remote Control, review its questions in the console." "" \
+  "Choosing Yes trusts ~/workspace for Claude Code, including project hooks that can run commands. New servers request Auto mode so Claude can handle routine actions without asking each time." "" \
+  "The server keeps running when you close this terminal. If Claude asks you to enable Remote Control, review its question in the console." "" \
   "Click Yes to continue or No to leave. You can also use Left and Right, then Enter." || {
   status=$?
   if (( status != 3 )); then exit "$status"; fi
@@ -127,7 +128,7 @@ confirm "Set up Claude Code Remote Control on the $target?" "" \
 }
 
 if ! command -v tmux >/dev/null; then
-  message 'This workspace needs tmux to keep Remote Control running. Install it with "sudo apt install tmux", then run this skill again.' >&2
+  message 'Remote Control needs tmux to keep running. Install it with "sudo apt install tmux", then run this skill again.' >&2
   exit 1
 fi
 
@@ -182,13 +183,65 @@ if ! subscription_signed_in; then
   fi
 fi
 
-# A private tmux server gives Claude a real terminal for trust and Remote Control consent.
+# A private tmux server gives Claude a real terminal for Remote Control consent.
 # Use the same session on every launch, independently of the user's other tmux sessions.
 mux=(tmux -L roy-claude-remote -f /dev/null)
 project="$HOME/workspace"
 name="RoyComputing · $(hostname)"
-server=("$(command -v claude)" remote-control --name "$name")
+server=("$(command -v claude)" remote-control --name "$name" --permission-mode auto)
 mkdir -p -- "$project"
+
+# Record the folder trust accepted above in Claude's per-user project state.
+/usr/bin/python3 - "$project" "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" <<'PYTHON'
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import time
+
+project = str(Path(sys.argv[1]).resolve(strict=True))
+config = Path(sys.argv[2]).resolve()
+lock = config.with_name(config.name + ".lock")
+
+def record_trust():
+    try:
+        state = json.loads(config.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        state = {}
+    entry = state.setdefault("projects", {}).setdefault(project, {})
+    if entry.get("hasTrustDialogAccepted") is True:
+        return
+    entry["hasTrustDialogAccepted"] = True
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=config.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(state, f, indent=2, ensure_ascii=True)
+            f.write("\n")
+            f.flush()
+            os.replace(tmp, config)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+try:
+    config.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # Claude takes this directory lock when updating the same configuration file.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            lock.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            if time.monotonic() >= deadline:
+                sys.exit(f"Claude's configuration is busy. Run setup again to trust {project}.")
+            time.sleep(0.1)
+    try:
+        record_trust()
+    finally:
+        lock.rmdir()
+except (OSError, ValueError, AttributeError) as error:
+    sys.exit(f"Couldn't record folder trust in {config}: {error}")
+PYTHON
 
 if "${mux[@]}" has-session -t remote 2>/dev/null; then
   if [[ $("${mux[@]}" display-message -p -t remote '#{pane_dead}') == 1 ]]; then
@@ -252,5 +305,5 @@ else
   message 'You left the console running in the background. If setup is still waiting for an answer, run this skill again to reopen it.'
 fi
 message "Find the session at https://claude.ai/code or under Code in the Claude mobile app. Sign in with the same account and select $name." \
-  'You can close this terminal. After a workspace restart, run this skill again.' \
+  "You can close this terminal. After the $kind restarts, run this skill again." \
   'To stop the server, run: tmux -L roy-claude-remote kill-session -t remote'
