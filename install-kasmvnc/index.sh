@@ -203,6 +203,29 @@ apt-get update -qq
 apt-get install -y --no-install-recommends "$deb" openbox
 usermod -aG ssl-cert roy
 
+# KasmVNC 1.5.2 bundles base.css into a hashed UI stylesheet. Hide its logos once.
+stylesheet=$(dpkg-query -L kasmvncserver | grep -E '/www/assets/ui-[^/]+\.css$')
+if ! grep -Fxq '/* RoySkill: hide KasmVNC logos */' "$stylesheet"; then
+  cat >> "$stylesheet" <<'CSS'
+
+/* RoySkill: hide KasmVNC logos */
+#noVNC_logo,
+.noVNC_logo,
+.kasm_logo,
+#noVNC_kasm_banner,
+#noVNC_control_bar_anchor .kasm-logo,
+#noVNC_loading .kasm_logo,
+#noVNC_loading_logo {
+    display: none !important;
+}
+CSS
+fi
+
+# The loading and reconnecting screens draw their logo as a CSS background.
+if ! grep -Fxq '#noVNC_transition { background-image: none; }' "$stylesheet"; then
+  printf '\n%s\n' '#noVNC_transition { background-image: none; }' >> "$stylesheet"
+fi
+
 # Fix the display size and serve the web client on workspace loopback.
 as_roy() {
   sudo -Hu roy -- "$@"
