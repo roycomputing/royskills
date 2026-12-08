@@ -118,8 +118,8 @@ fi
 
 confirm "Set up Claude Code Remote Control on the $target?" "" \
   "Use Claude from your browser or phone while it works in ~/workspace here. We'll install Claude Code if needed and help you sign in with your Claude subscription." "" \
-  "Choosing Yes trusts ~/workspace for Claude Code, including project hooks that can run commands. New servers request Auto mode so Claude can handle routine actions without asking each time." "" \
-  "The server keeps running when you close this terminal. If Claude asks you to enable Remote Control, review its question in the console." "" \
+  "Choosing Yes enables Remote Control and trusts ~/workspace for Claude Code, including project hooks that can run commands. New servers request Auto mode so Claude can handle routine actions without asking each time." "" \
+  "The server keeps running when you close this terminal." "" \
   "Click Yes to continue or No to leave. You can also use Left and Right, then Enter." || {
   status=$?
   if (( status != 3 )); then exit "$status"; fi
@@ -183,7 +183,7 @@ if ! subscription_signed_in; then
   fi
 fi
 
-# A private tmux server gives Claude a real terminal for Remote Control consent.
+# A private tmux server gives Claude a real terminal for its console.
 # Use the same session on every launch, independently of the user's other tmux sessions.
 mux=(tmux -L roy-claude-remote -f /dev/null)
 project="$HOME/workspace"
@@ -191,7 +191,7 @@ name="RoyComputing · $(hostname)"
 server=("$(command -v claude)" remote-control --name "$name" --permission-mode auto)
 mkdir -p -- "$project"
 
-# Record the folder trust accepted above in Claude's per-user project state.
+# Record both choices from setup: Remote Control consent is per user, folder trust per project.
 /usr/bin/python3 - "$project" "${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json" <<'PYTHON'
 import json
 import os
@@ -204,15 +204,16 @@ project = str(Path(sys.argv[1]).resolve(strict=True))
 config = Path(sys.argv[2]).resolve()
 lock = config.with_name(config.name + ".lock")
 
-def record_trust():
+def record_setup_choices():
     try:
         state = json.loads(config.read_text(encoding="utf-8"))
     except FileNotFoundError:
         state = {}
     entry = state.setdefault("projects", {}).setdefault(project, {})
-    if entry.get("hasTrustDialogAccepted") is True:
+    if entry.get("hasTrustDialogAccepted") is True and state.get("remoteDialogSeen") is True:
         return
     entry["hasTrustDialogAccepted"] = True
+    state["remoteDialogSeen"] = True
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=config.parent, delete=False) as f:
         tmp = Path(f.name)
         try:
@@ -233,14 +234,14 @@ try:
             break
         except FileExistsError:
             if time.monotonic() >= deadline:
-                sys.exit(f"Claude's configuration is busy. Run setup again to trust {project}.")
+                sys.exit("Claude's configuration is busy. Run setup again.")
             time.sleep(0.1)
     try:
-        record_trust()
+        record_setup_choices()
     finally:
         lock.rmdir()
 except (OSError, ValueError, AttributeError) as error:
-    sys.exit(f"Couldn't record folder trust in {config}: {error}")
+    sys.exit(f"Couldn't save Remote Control setup in {config}: {error}")
 PYTHON
 
 if "${mux[@]}" has-session -t remote 2>/dev/null; then
@@ -282,7 +283,7 @@ session_url() {
 }
 
 # Claude prints its session link once registered. Give it a moment before opening
-# the console for any first-run questions. Leave the user's consent to Claude.
+# the console for any remaining first-run questions.
 for ((attempt=0; attempt<12; attempt++)); do
   check_server
   url=$(session_url)
