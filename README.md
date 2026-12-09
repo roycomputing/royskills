@@ -1,6 +1,8 @@
 # RoySkills
 
-RoySkills are AI-generated Bash scripts that automate setup tasks on RoyComputing computers. A skill runs either on the computer host or inside a particular workspace.
+RoySkills are AI-generated Bash scripts that automate setup tasks on RoyComputing computers or workspaces.
+
+A RoySkill runs either inside a particular workspace, or on the computer host directly (in which case it can manipulate any workspace using the `incus` command).
 
 ## Machine state
 
@@ -22,28 +24,34 @@ Provisioned login sessions supply these environment variables.
 | `ROYCOMPUTING_IPV4` | Public IPv4 address of the owning computer, including when read inside a workspace. |
 | `ROYCOMPUTING_COMPUTER_DOMAIN` | Domain assigned to the owning computer, of the form `<computer-label>.roycomputing.net`. The host and all its workspaces share this value. |
 
-## Writing a skill
+## Writing a RoySkill
 
 Place the entry point at `<skill-name>/index.sh`. Use 1–64 lowercase ASCII letters, digits, hyphens, or underscores for the directory name. The dashboard downloads only that file from `main` to a temporary path on the target machine and runs it with Bash. Keep the script self-contained. Standard input stays connected to the terminal for prompts and sign-in.
 
-The launcher passes either zero arguments or one JSON value as `$1`. Parse it with `jq` or Python and validate the fields your skill needs. For example, a host-side skill acting on one workspace can receive `{"workspaceName":"my-workspace"}`. Check that the skill is on the host and that the named workspace exists before acting on it.
+The launcher passes either zero arguments or one JSON value as `$1`. Parse it with `jq` or Python and validate the fields your RoySkill needs. For example, a host-side RoySkill acting on one workspace can receive `{"workspaceName":"my-workspace"}`. Check that the RoySkill is on the host and that the named workspace exists before acting on it.
 
-Before making changes, tell the user which machine and software the skill will modify and ask for confirmation. Run user-level setup as `roy` and use `sudo` for the individual operations that need it.
+Before making changes, tell the user which machine and software the RoySkill will modify and ask for confirmation. Run user-level setup as `roy` and use `sudo` for the individual operations that need it.
 
 ## Serving a website from a workspace
 
-Run any skill that publishes a workspace website **on the host**. From there, use `incus exec` to set up the web service inside the selected workspace and configure Caddy on the host to serve it over HTTPS. Bind the service to the workspace’s network interface so Caddy can reach its listening port.
+Royskills that publish a workspace website should run **on the host**. From there, use `incus exec` to set up the web service inside the selected workspace and configure Caddy on the host to serve it over HTTPS.
 
-Choose a public subdomain label from the service name and a random suffix, such as `notebook-7f3c2a`. This identifies the service and lets several workspaces on the same computer publish their own copies. Generate the label on first setup and reuse it on subsequent runs so the URL stays stable. The workspace name belongs in the config filename and proxy target. The public URL is `https://<chosen-subdomain>.<computer-domain>`.
+For each website the RoySkill wants to make available (typically just one), a website subdomain of the form `<website-name>-<workspace-uuid-group5>` must be generated, where `<website-name>` is the chosen human-readable public identifier (like "openclaw" or "my-first-website") and `<workspace-uuid-group5>` is the last random group of the workspace's Incus `volatile.uuid` property.
 
-For each workspace your skill publishes, write one site file at `/etc/caddy/roycomputing.d/<workspace-name>.<chosen-subdomain>.caddy`. The host Caddyfile already imports this directory and configures wildcard TLS for the computer domain. Use `reverse_proxy` with the workspace’s Incus DNS name and the port the service listens on inside the workspace.
+Therefore, each published website obtains a stable and unique subdomain that is unaffected by workspace name changes. The computer host can serve many different workspace websites because the `<workspace-uuid-group5>` changes with each workspace, and within a single workspace many different services can be published because the `<website-name>` part changes with each service.
 
-For example, for a workspace named `lab` serving a notebook on port `8888`, write `lab.notebook-7f3c2a.caddy` with the following content, substituting the value of `ROYCOMPUTING_COMPUTER_DOMAIN` for `<computer-domain>` when generating the file.
+As a result, public URLs of published websites should be of the form `https://<chosen-subdomain>.<computer-domain>`, where `<computer-domain>` is equal to the `ROYCOMPUTING_COMPUTER_DOMAIN` env var, itself typically of the form `<computer-label>.roycomputing.net`.
+
+For each website the RoySkill wants to make available (typically just one), manage one site file at `/etc/caddy/roycomputing.d/<chosen-subdomain>.caddy`, where `<chosen-subdomain>` is of the form `<website-name>-<workspace-uuid-group5>` like explained above. The host Caddyfile already imports this directory and configures wildcard TLS for the computer domain. Use `reverse_proxy` with the workspace’s Incus DNS name and the port the service listens on inside the workspace.
+
+For example, for a workspace named `a-neat-workspace` with Incus `volatile.uuid` of `a3f8c2e1-7b4d-4e9a-8c1f-2d6b5a9e0f3c` serving a website named `my-first-website` on port `8888`, write `my-first-website-2d6b5a9e0f3c.caddy` with the following content, substituting the value of `ROYCOMPUTING_COMPUTER_DOMAIN` for `<computer-domain>` when generating the file:
 
 ```caddyfile
-notebook-7f3c2a.<computer-domain> {
-    reverse_proxy lab.incus:8888
+my-first-website-2d6b5a9e0f3c.<computer-domain> {
+    reverse_proxy a-neat-workspace.incus:8888
 }
 ```
 
-If the host resolver needs the Incus bridge’s DNS server to resolve workspace names, configure Caddy’s upstream resolver to use it. Validate the full configuration with `sudo caddy validate --config /etc/caddy/Caddyfile` before applying it with `sudo systemctl reload caddy`.
+In RoyComputing, workspaces in the Incus network run with port isolation enabled, meaning a workspace cannot communicate to another workspace laterally. It is therefore OK to have the web services bound to 0.0.0.0 in the workspaces, which makes it easy to target them via workspace name (`<name>.incus`) in Caddy configuration files.
+
+It's a good idea to validate the full configuration with `sudo caddy validate --config /etc/caddy/Caddyfile` before applying it with `sudo systemctl reload caddy`.
