@@ -182,10 +182,17 @@ trap 'message "Setup stopped while $stage." "Check the message above, then launc
 
 message "1. Install Hermes in $workspace" 'Setup will use your existing Hermes installation or install the stable release.'
 hermes=/home/roy/.local/bin/hermes
+build_env=()
+memory_kib=$(guest cat /proc/meminfo | awk '/^MemTotal:/ {print $2}')
+if [[ $memory_kib =~ ^[1-9][0-9]*$ ]] && (( memory_kib <= 4 * 1024 * 1024 )); then
+  # Leave room for the desktop and host while uv installs packages and Vite builds the Webapp.
+  build_env=(UV_CONCURRENT_DOWNLOADS=2 NODE_OPTIONS=--max-old-space-size=1536 RAYON_NUM_THREADS=1)
+fi
+as_roy() { guest sudo -Hu roy env "${build_env[@]}" "$hermes" --profile default "$@"; }
 model_default=keep
-if ! guest test -x "$hermes"; then
+if ! guest test -x "$hermes" || ! as_roy config get terminal.cwd >/dev/null; then
   model_default=choose
-  guest sudo -Hu roy bash -se <<'INSTALL'
+  guest sudo -Hu roy env "${build_env[@]}" bash -se <<'INSTALL'
 set -eu
 script=$(mktemp)
 trap 'rm -f -- "$script"' EXIT
@@ -193,10 +200,8 @@ curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scri
 bash "$script" --channel stable --non-interactive
 INSTALL
 fi
-# Pin setup and the boot-time service to roy's default gateway profile.
-as_roy() { guest sudo -Hu roy "$hermes" --profile default "$@"; }
 interactive_hermes() {
-  incus exec "$target" --project default -t --cwd /home/roy/workspace -- sudo -Hu roy "$hermes" --profile default "$@"
+  incus exec "$target" --project default -t --cwd /home/roy/workspace -- sudo -Hu roy env "${build_env[@]}" "$hermes" --profile default "$@"
 }
 
 stage='registering the Webapp with Nous Portal'
@@ -241,9 +246,40 @@ if [[ $terminal_cwd == "." ]]; then
 fi
 as_roy webapp --build-only
 
-# Incus workspaces run systemd. Hermes generates the boot-time system unit
-# with roy's identity and runtime paths, and reuses it on subsequent installs.
-guest "$hermes" --profile default gateway install --system --run-as-user roy --start-on-login --no-start-now
+# Write the system unit as root. The Hermes launcher must always open its dependency store as roy.
+guest bash -se -- "$service" "$hermes" <<'SERVICE'
+set -eu
+unit=/etc/systemd/system/$1
+candidate=$(mktemp "${unit}.XXXXXX")
+trap 'rm -f "$candidate"' EXIT
+user_manager=user@$(id -u roy).service
+cat > "$candidate" <<UNIT
+[Unit]
+Description=Hermes gateway for the workspace
+After=network-online.target $user_manager
+Wants=network-online.target $user_manager
+
+[Service]
+User=roy
+WorkingDirectory=/home/roy/workspace
+Environment=HOME=/home/roy
+Environment=HERMES_HOME=/home/roy/.hermes
+Environment=PATH=/home/roy/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=$2 --profile default gateway run --external-supervisor
+Restart=always
+RestartSec=5
+SuccessExitStatus=75
+RestartPreventExitStatus=78
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+chmod 644 "$candidate"
+mv -fT "$candidate" "$unit"
+SERVICE
+guest systemctl daemon-reload
+guest systemctl enable "$service"
 guest systemctl restart "$service"
 message 'Waiting for the Webapp to start…' 'Checking the sign-in gate before publishing the site.'
 curl --noproxy '*' --retry 90 --retry-connrefused --retry-delay 2 --retry-max-time 180 --max-time 10 -fs \
