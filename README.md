@@ -22,7 +22,7 @@ Provisioned login sessions supply these environment variables.
 | `ROYCOMPUTING_IS_HOST` | The string `true` on the host and `false` inside a workspace. Compare the value explicitly because both strings are nonempty. |
 | `ROYCOMPUTING_COMPUTER_ID` | ID of the owning computer, shared by its host and workspaces. |
 | `ROYCOMPUTING_IPV4` | Public IPv4 address of the owning computer, including when read inside a workspace. |
-| `ROYCOMPUTING_COMPUTER_DOMAIN` | Domain assigned to the owning computer, of the form `<computer-label>.roycomputing.net`. The host and all its workspaces share this value. |
+| `ROYCOMPUTING_COMPUTER_DOMAIN` | Domain assigned to the owning computer, of the form `<computer-subdomain>.roycomputing.net`. The host and all its workspaces share this value. |
 
 ## Writing a RoySkill
 
@@ -36,13 +36,13 @@ Before making changes, tell the user which machine and software the RoySkill wil
 
 Royskills that publish a workspace website should run **on the host**. From there, use `incus exec` to set up the web service inside the selected workspace and configure Caddy on the host to serve it over HTTPS.
 
-For each website the RoySkill wants to make available (typically just one), a website subdomain of the form `<website-name>-<workspace-uuid-group5>` must be generated, where `<website-name>` is the chosen human-readable public identifier (like "openclaw" or "my-first-website") and `<workspace-uuid-group5>` is the last random group of the workspace's Incus `volatile.uuid` property.
+For each website the RoySkill wants to make available (typically just one), a website subdomain of the form `<website-name>-<workspace-roy-unique-id>` must be generated, where `<website-name>` is the chosen human-readable public identifier (like "openclaw" or "my-first-website") and `<workspace-roy-unique-id>` is the last random group of the workspace's Incus `volatile.uuid` property.
 
-Therefore, each published website obtains a stable and unique subdomain that is unaffected by workspace name changes. The computer host can serve many different workspace websites because the `<workspace-uuid-group5>` changes with each workspace, and within a single workspace many different services can be published because the `<website-name>` part changes with each service.
+Therefore, each published website obtains a stable and unique subdomain that is unaffected by workspace name changes. The computer host can serve many different workspace websites because the `<workspace-roy-unique-id>` changes with each workspace, and within a single workspace many different services can be published because the `<website-name>` part changes with each service.
 
-As a result, public URLs of published websites should be of the form `https://<chosen-subdomain>.<computer-domain>`, where `<computer-domain>` is equal to the `ROYCOMPUTING_COMPUTER_DOMAIN` env var, itself typically of the form `<computer-label>.roycomputing.net`.
+As a result, public URLs of published websites should be of the form `https://<chosen-subdomain>.<computer-domain>`, where `<computer-domain>` is equal to the `ROYCOMPUTING_COMPUTER_DOMAIN` env var, itself typically of the form `<computer-subdomain>.roycomputing.net`.
 
-For each website the RoySkill wants to make available (typically just one), manage one site file at `/etc/caddy/roycomputing.d/<chosen-subdomain>.caddy`, where `<chosen-subdomain>` is of the form `<website-name>-<workspace-uuid-group5>` like explained above. The host Caddyfile already imports this directory and configures wildcard TLS for the computer domain. Use `reverse_proxy` with the workspace’s Incus DNS name and the port the service listens on inside the workspace.
+For each website the RoySkill wants to make available (typically just one), manage one site file at `/etc/caddy/roycomputing.d/<chosen-subdomain>.caddy`, where `<chosen-subdomain>` is of the form `<website-name>-<workspace-roy-unique-id>` like explained above. The host Caddyfile already imports this directory and configures wildcard TLS for the computer domain. Use `reverse_proxy` with the workspace’s Incus DNS name and the port the service listens on inside the workspace.
 
 For example, for a workspace named `a-neat-workspace` with Incus `volatile.uuid` of `a3f8c2e1-7b4d-4e9a-8c1f-2d6b5a9e0f3c` serving a website named `my-first-website` on port `8888`, write `my-first-website-2d6b5a9e0f3c.caddy` with the following content, substituting the value of `ROYCOMPUTING_COMPUTER_DOMAIN` for `<computer-domain>` when generating the file:
 
