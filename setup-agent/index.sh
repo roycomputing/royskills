@@ -116,7 +116,6 @@ case "$app" in
   antigravity) name=Antigravity; action='Sign in with Google to control this workspace from a browser.' ;;
   grok) name='Grok Build'; action='Sign in to let Grok Build run tasks in this workspace while you are away.' ;;
   copilot) name='GitHub Copilot'; action='Sign in and enter /remote on to continue from your browser or phone.' ;;
-  openclaw) name=OpenClaw; action='Choose a model and a chat app. Your assistant will start with this workspace.' ;;
   paseo) name=Paseo; action='Start Paseo and choose whether to pair a phone.' ;;
   *) message 'Choose an app on your workspace dashboard.'; exit 1 ;;
 esac
@@ -195,10 +194,6 @@ case "$app" in
     install_package copilot @github/copilot
     message 'In Copilot, enter /remote on' 'Follow the prompts and open the link on your other device.'
     tmux -L roy-copilot -f /dev/null new-session -A -s copilot -c "$PWD" copilot
-    ;;
-  openclaw)
-    install_package openclaw openclaw
-    openclaw onboard --flow quickstart --install-daemon
     ;;
   paseo)
     install_package paseo @getpaseo/cli

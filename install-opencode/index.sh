@@ -200,17 +200,21 @@ SERVICE
 )
 [[ $password =~ ^[a-f0-9]{32}$ ]] || { message 'Could not read the dashboard password.'; exit 1; }
 
+api() {
+  printf 'user = "opencode:%s"\n' "$password" |
+    curl --noproxy '*' -fsS --max-time 15 --config - "$@"
+}
+
 # Check the private API before routing traffic and again through the public sign-in gate.
 check_login() {
   local endpoint=$1 code
   code=$(curl --noproxy '*' -sS --retry 25 --retry-connrefused --retry-delay 1 --retry-max-time 45 \
     --max-time 8 -o /dev/null -w '%{http_code}' "$endpoint/api/info")
   [[ $code == 401 ]] || { message 'The dashboard did not require sign-in. Setup stopped.'; exit 1; }
-  printf 'user = "opencode:%s"\n' "$password" |
-    curl --noproxy '*' -fsS --max-time 10 --config - "$endpoint/api/info" |
-    jq -e '.version | startswith("2.")' >/dev/null
+  api "$endpoint/api/info" | jq -e '.version | startswith("2.")' >/dev/null
 }
-check_login "http://$workspace.incus:4096"
+private="http://$workspace.incus:4096"
+check_login "$private"
 
 message 'Preparing your private dashboard link…'
 # Require login even if the workspace is replaced or another program takes the port.
@@ -264,8 +268,29 @@ trap 'rm -rf -- "$scratch"' EXIT
 CADDY
 
 check_login "$url"
+# OpenCode 2 routes sessions by the unpadded base64url of the browser's server origin.
+# Reuse the latest workspace conversation or create an empty one without sending a prompt.
+session_url() {
+  local sessions id server
+  sessions=$(api "$private/api/session?directory=/home/roy/workspace&archived=false&parentID=null&order=desc&limit=1") || return 1
+  if jq -e '.data == []' <<<"$sessions" >/dev/null; then
+    id=$(api "$private/api/session" --json '{"location":{"directory":"/home/roy/workspace"}}' |
+      jq -er '.data.id') || return 1
+  else
+    id=$(jq -er '.data[0].id' <<<"$sessions") || return 1
+  fi
+  [[ $id =~ ^ses_[a-zA-Z0-9_-]+$ ]] || return 1
+  server=$(printf '%s' "$url" | base64 -w0 | tr '+/' '-_' | tr -d '=') || return 1
+  printf '%s/server/%s/session/%s' "$url" "$server" "$id"
+}
+if link=$(session_url); then
+  instructions='Open the link and sign in to start chatting. Choose a model marked Free.'
+else
+  link=$url
+  instructions='Open the link, sign in and add /home/roy/workspace as a project.'
+fi
 message 'Your OpenCode dashboard is ready' \
-  'Open the link and sign in. Add /home/roy/workspace as a project and pick a Free model.' \
+  "$instructions" \
   'Open this tile again to see the same login.'
 # Keep the URL and password on their own lines for copying in narrow terminals.
-printf '\n%s\n\nUsername: opencode\nPassword: %s\n\n' "$url" "$password"
+printf '\n%s\n\nUsername: opencode\nPassword: %s\n\n' "$link" "$password"
