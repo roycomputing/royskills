@@ -1,0 +1,271 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then
+  printf '\033[2J\033[H'
+fi
+
+# Rich (supplied with Textual) prints static panels without requesting terminal input.
+message() {
+  /usr/bin/python3 - "$@" <<'PYTHON'
+import sys
+
+from rich.console import Console
+from rich.padding import Padding
+from rich.panel import Panel
+from rich.text import Text
+
+body = "\n".join(sys.argv[1:])
+console = Console()
+if console.is_terminal and not console.is_dumb_terminal:
+    panel = Panel(Text(body), title="RoySkill · OpenCode", style="white on #17466a")
+    console.print(Padding(panel, (1, 1)))
+else:
+    print(body)
+PYTHON
+}
+
+# Feed Python its source on fd 3 so Textual can read keys and clicks from stdin.
+confirm() {
+  /usr/bin/python3 /dev/fd/3 "$@" 3<<'PYTHON'
+import os
+import select
+import sys
+import termios
+import time
+import tty
+
+from textual.app import App
+from textual.containers import Horizontal
+from textual.widgets import Button, Static
+
+
+class Confirmation(App[bool]):
+    AUTO_FOCUS = "#no"
+    BINDINGS = [
+        ("left", "focus('yes')", "Yes"),
+        ("right", "focus('no')", "No"),
+        ("escape", "quit", "Cancel"),
+        ("ctrl+c", "quit", "Cancel"),
+    ]
+    CSS = """
+    Screen { height: auto; background: transparent; }
+    Static { height: auto; padding: 1 2; margin: 0 1; background: #17466a; color: white; }
+    Horizontal { dock: bottom; height: 3; margin: 0 1; }
+    Button { width: 1fr; min-width: 0; }
+    Button:focus { background: #17659a; text-style: bold reverse; }
+    """
+
+    def compose(self):
+        yield Static("\n".join(sys.argv[1:]), markup=False)
+        with Horizontal():
+            yield Button("Set up", id="yes")
+            yield Button("Cancel", id="no")
+
+    def on_button_pressed(self, event: Button.Pressed):
+        self.exit(event.button.id == "yes")
+
+
+def finish_terminal_input(fd):
+    # The terminal processes this status query after Textual's mouse-off sequence.
+    # Its reply follows any in-flight input reports on the same SSH stream.
+    sys.stderr.write("\x1b[5n")
+    sys.stderr.flush()
+    deadline = time.monotonic() + 2
+    tail = b""
+    while not tail.endswith(b"\x1b[0n"):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            break
+        byte = os.read(fd, 1)
+        if not byte:
+            break
+        tail = tail[-3:] + byte
+
+
+if not (sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()):
+    sys.exit("Open this skill in an interactive terminal to confirm installation.")
+
+fd = sys.stdin.fileno()
+original = termios.tcgetattr(fd)
+try:
+    # Keep echo off across Textual's shutdown until the terminal has replied.
+    tty.setcbreak(fd, termios.TCSANOW)
+    app = Confirmation()
+    answer = app.run(inline=True, inline_no_clear=True)
+    finish_terminal_input(fd)
+finally:
+    termios.tcsetattr(fd, termios.TCSANOW, original)
+
+if app.return_code:
+    sys.exit(app.return_code)
+if answer is not True:
+    sys.exit(3)
+PYTHON
+}
+
+fail() { message "Setup stopped" "$*" >&2; exit 1; }
+
+[[ ${ROYCOMPUTING_IS_HOST:-} == true ]] || fail 'Launch OpenCode from the workspace dashboard. Setup runs on the computer that owns the workspace.'
+[[ $# == 1 ]] ||
+  fail 'The workspace name is missing. Reopen this skill from the workspace dashboard.'
+workspace=$(python3 -c '
+import json, re, sys
+name = json.loads(sys.argv[1])["workspaceName"]
+if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", name):
+    sys.exit(1)
+print(name)
+' "$1" 2>/dev/null) || fail 'The workspace name is invalid. Reopen this skill from the workspace dashboard.'
+domain=${ROYCOMPUTING_COMPUTER_DOMAIN:-}
+[[ $domain =~ ^[a-z0-9]{7}\.(test\.)?roycomputing\.net$ ]] || fail 'The computer domain is missing or invalid. Reopen the terminal from the dashboard.'
+target="local:$workspace"
+guest() { incus exec "$target" --project default -T --cwd /home/roy -- "$@"; }
+guest true || fail "Could not reach $workspace. Start the workspace from the dashboard, then try again."
+uuid=$(incus config get "$target" volatile.uuid --project default)
+[[ $uuid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || fail "Could not read a valid Incus UUID for $workspace."
+label=opencode-${uuid##*-}
+hostname=$label.$domain
+url=https://$hostname
+
+confirm "Set up OpenCode in workspace $workspace?" '' \
+  "We’ll install OpenCode if needed and start it with the workspace. Your computer will share the dashboard over HTTPS." \
+  '' "Anyone with the login can use this workspace. Keep it private." \
+  '' 'Click a button or use the arrow keys and press Enter.' || {
+  status=$?
+  [[ $status == 3 ]] || exit "$status"
+  message 'Setup cancelled.'
+  exit 0
+}
+
+mkdir -p "$HOME/.cache/roycomputing"
+exec 9>"$HOME/.cache/roycomputing/$label.lock"
+flock -n 9 || { message 'OpenCode setup is already running.'; exit 1; }
+trap 'message "Could not finish setting up OpenCode." "Check the message above and try again." >&2' ERR
+
+message "Starting OpenCode in $workspace…" 'Keep this tab open until your dashboard link appears.'
+# Keep the dashboard installation separate from any CLI the user installed.
+guest sudo -Hu roy bash -se <<'INSTALL'
+set -eu
+prefix="$HOME/.local/share/roycomputing/opencode"
+if [[ ! -x $prefix/bin/opencode ]]; then
+  npm install --global --prefix "$prefix" --no-fund --no-audit @opencode/cli@2
+fi
+"$prefix/bin/opencode" --version
+INSTALL
+
+# Save a single password across relaunches. Only the service and the workspace owner need it.
+service=roy-opencode.service
+password=$(guest bash -se -- "$service" <<'SERVICE'
+set -eu
+umask 077
+unit=/etc/systemd/system/$1
+envfile=/etc/roy-opencode.env
+if ! systemctl is-active --quiet "$1" && [[ -n $(ss -H -ltn 'sport = :4096') ]]; then
+  echo 'Another app is using port 4096. Stop it and try again.' >&2
+  exit 1
+fi
+if [[ ! -e $envfile ]]; then
+  secret=$(openssl rand -hex 16)
+  printf 'OPENCODE_PASSWORD=%s\n' "$secret" > "$envfile"
+fi
+candidate=$(mktemp "${unit}.XXXXXX")
+trap 'rm -f -- "$candidate"' EXIT
+cat > "$candidate" <<'UNIT'
+[Unit]
+Description=RoyComputing OpenCode dashboard
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=roy
+WorkingDirectory=/home/roy/workspace
+Environment=HOME=/home/roy
+Environment=PATH=/home/roy/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/roy-opencode.env
+ExecStart=/home/roy/.local/share/roycomputing/opencode/bin/opencode serve --hostname 0.0.0.0 --port 4096
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+if ! cmp -s "$candidate" "$unit"; then
+  chmod 644 "$candidate"
+  mv -fT "$candidate" "$unit"
+  systemctl daemon-reload
+fi
+systemctl enable --now "$1" >&2
+sed -n 's/^OPENCODE_PASSWORD=//p' "$envfile"
+SERVICE
+)
+[[ $password =~ ^[a-f0-9]{32}$ ]] || { message 'Could not read the dashboard password.'; exit 1; }
+
+# Check the private API before routing traffic and again through the public sign-in gate.
+check_login() {
+  local endpoint=$1 code
+  code=$(curl --noproxy '*' -sS --retry 25 --retry-connrefused --retry-delay 1 --retry-max-time 45 \
+    --max-time 8 -o /dev/null -w '%{http_code}' "$endpoint/api/info")
+  [[ $code == 401 ]] || { message 'The dashboard did not require sign-in. Setup stopped.'; exit 1; }
+  printf 'user = "opencode:%s"\n' "$password" |
+    curl --noproxy '*' -fsS --max-time 10 --config - "$endpoint/api/info" |
+    jq -e '.version | startswith("2.")' >/dev/null
+}
+check_login "http://$workspace.incus:4096"
+
+message 'Preparing your private dashboard link…'
+# Require login even if the workspace is replaced or another program takes the port.
+hash=$(printf '%s\n' "$password" | caddy hash-password)
+sudo bash -se -- "$label" "$hostname" "$workspace" "$uuid" "$hash" <<'CADDY'
+set -euo pipefail
+label=$1
+hostname=$2
+workspace=$3
+uuid=$4
+dir=/etc/caddy/roycomputing.d
+site="$dir/$label.caddy"
+owner="# Managed by the OpenCode RoySkill for workspace $uuid"
+
+# Use the same directory lock as workspace desktop provisioning.
+exec 8<"$dir"
+flock 8
+scratch=$(mktemp -d "$dir/.opencode-XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+if [[ -e $site ]]; then
+  if [[ $(head -n 1 "$site") != "$owner" ]]; then
+    echo "Another site already uses $site." >&2
+    exit 1
+  fi
+  cp -p "$site" "$scratch/original"
+fi
+cat > "$scratch/site" <<SITE
+$owner
+$hostname {
+    basic_auth {
+        opencode $5
+    }
+    reverse_proxy $workspace.incus:4096
+}
+SITE
+chmod 644 "$scratch/site"
+# Restore the previous route if validation or reload fails or setup is interrupted.
+restore_site() {
+  if [[ -f $scratch/original ]]; then
+    mv -fT "$scratch/original" "$site"
+  else
+    rm -f "$site"
+  fi
+  rm -rf -- "$scratch"
+}
+trap restore_site EXIT
+mv -fT "$scratch/site" "$site"
+caddy validate --config /etc/caddy/Caddyfile
+systemctl reload caddy
+trap 'rm -rf -- "$scratch"' EXIT
+CADDY
+
+check_login "$url"
+message 'Your OpenCode dashboard is ready' \
+  'Open the link and sign in. Add /home/roy/workspace as a project and pick a Free model.' \
+  'Open this tile again to see the same login.'
+# Keep the URL and password on their own lines for copying in narrow terminals.
+printf '\n%s\n\nUsername: opencode\nPassword: %s\n\n' "$url" "$password"
