@@ -128,7 +128,7 @@ hostname=$label.$domain
 url=https://$hostname
 
 confirm "Set up OpenClaw in workspace $workspace?" '' \
-  "OpenClaw will start with this workspace. Your computer will share its dashboard over HTTPS." \
+  "OpenClaw will start with this workspace and can see and control its desktop. Your computer will share the dashboard over HTTPS." \
   '' "Anyone with access can control your workspace. Keep the link and login private." \
   '' 'Click a button or use the arrow keys and press Enter.' || {
   status=$?
@@ -148,21 +148,85 @@ runtime=/run/user/$(guest id -u roy)
 as_roy=(sudo -Hu roy env "XDG_RUNTIME_DIR=$runtime" "DBUS_SESSION_BUS_ADDRESS=unix:path=$runtime/bus"
   PATH=/home/roy/.local/bin:/usr/local/bin:/usr/bin:/bin)
 claw() { guest "${as_roy[@]}" openclaw "$@"; }
+user_service() { guest "${as_roy[@]}" systemctl --user "$@"; }
 if ! guest "${as_roy[@]}" sh -c 'command -v openclaw' >/dev/null; then
   guest "${as_roy[@]}" npm install --global --prefix /home/roy/.local --no-fund --no-audit openclaw@latest
 fi
 
 active=false
-if guest "${as_roy[@]}" systemctl --user is-active --quiet openclaw-gateway.service; then
+if user_service is-active --quiet openclaw-gateway.service; then
   active=true
 elif [[ -n $(guest ss -H -ltn 'sport = :18789') ]]; then
   fail "Another app is using port 18789 in $workspace. Stop it and try again."
 fi
 if ! guest test -s /home/roy/.openclaw/openclaw.json; then
-  message 'Choose a model in OpenClaw' 'You can skip messaging apps and connect them later.'
+  message 'Choose a model in OpenClaw' 'Choose one that understands images to ask about your screen.'
   incus exec "$target" --project default -t --cwd /home/roy -- "${as_roy[@]}" openclaw onboard \
     --flow quickstart --no-install-daemon --skip-health --skip-ui --skip-hooks --skip-skills --skip-search
 fi
+
+message 'Connecting your workspace desktop…'
+if ! guest test -x /usr/bin/X0tigervnc || ! guest test -x /usr/bin/tigervncpasswd; then
+  guest apt-get update -qq
+  guest env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends tigervnc-scraping-server tigervnc-tools
+fi
+
+# Share the existing KasmVNC display over authenticated, loopback-only RFB.
+# The viewer cannot inject input or exchange clipboard data. CUA handles actions.
+guest "${as_roy[@]}" bash -se <<'DESKTOP'
+set -euo pipefail
+umask 077
+units=$HOME/.config/systemd/user
+dropin=$units/openclaw-gateway.service.d
+private=$HOME/.local/share/roycomputing/openclaw-desktop
+mkdir -p "$dropin" "$private"
+# Classic VNC authentication uses exactly eight characters. OpenClaw reads
+# plain text and TigerVNC reads the encoded form of the same password.
+if [[ ! -s $private/password ]]; then
+  openssl rand -base64 6 > "$private/password"
+fi
+tigervncpasswd -f < "$private/password" > "$private/passwd.tmp"
+mv -fT "$private/passwd.tmp" "$private/passwd"
+
+cat > "$dropin/roy-desktop.conf" <<'UNIT'
+[Unit]
+Wants=openclaw-desktop.service
+After=kasmvncserver@:1.service
+
+[Service]
+Environment=DISPLAY=:1
+Environment=XAUTHORITY=%h/.Xauthority
+Environment=XDG_SESSION_TYPE=x11
+Environment=DBUS_SESSION_BUS_ADDRESS=unix:path=%t/bus
+UNIT
+
+# Only the gateway pulls in this unit. Stop it on loss of either service,
+# including a gateway crash, and propagate explicit restart jobs.
+cat > "$units/openclaw-desktop.service" <<'UNIT'
+[Unit]
+Description=OpenClaw view of the workspace desktop
+BindsTo=openclaw-gateway.service kasmvncserver@:1.service
+PartOf=openclaw-gateway.service kasmvncserver@:1.service
+After=openclaw-gateway.service kasmvncserver@:1.service
+
+[Service]
+Type=exec
+Environment=XAUTHORITY=%h/.Xauthority
+ExecStart=/usr/bin/X0tigervnc -display :1 -localhost -interface 127.0.0.1 -rfbport 15901 \
+    -SecurityTypes VncAuth -PasswordFile %h/.local/share/roycomputing/openclaw-desktop/passwd \
+    -AcceptKeyEvents=0 -AcceptPointerEvents=0 -AcceptSetDesktopSize=0 -AcceptCutText=0 -SendCutText=0
+Restart=always
+RestartSec=3
+UNIT
+systemctl --user daemon-reload
+
+# OpenClaw loads local tool conventions from the agent's default workspace.
+notes=$HOME/.openclaw/workspace/AGENTS.md
+note='This RoyComputing workspace has a desktop on DISPLAY=:1.'
+if ! grep -Fqx "$note" "$notes"; then
+  printf '\n%s\n' "$note" >> "$notes"
+fi
+DESKTOP
 
 message 'Starting your dashboard…' 'This can take a few minutes.'
 # Caddy connects from the Incus bridge. Trust that address alone for forwarded client IPs.
@@ -179,18 +243,32 @@ current=$(claw config get gateway --json)
 jq -e '(.mode // "local") == "local" and (.auth.mode // "token") == "token" and
   (.port // 18789) == 18789 and (.tls.enabled != true) and (.tailscale.mode // "off") == "off"' \
   <<<"$current" >/dev/null || fail 'This workspace has custom OpenClaw gateway settings. Use a workspace with the default local gateway.'
-# Patch only dashboard settings. Leave the running service and active conversations alone on relaunch.
-if ! jq -e --argjson settings "$settings" '. == (. * $settings)' <<<"$current" >/dev/null; then
-  jq -n --argjson gateway "$settings" '{gateway: $gateway}' | claw config patch --stdin
-  if [[ $active == true ]]; then claw gateway restart; fi
-fi
+# OpenClaw skips the write when the effective settings already match.
+jq -n --argjson gateway "$settings" '{
+  gateway: $gateway,
+  desktop: {host: {enabled: true, managed: false, port: 15901,
+    passwordFile: "/home/roy/.local/share/roycomputing/openclaw-desktop/password"}},
+  plugins: {entries: {"cua-computer": {enabled: true}}}
+}' | claw config patch --stdin
 if [[ $active == false ]]; then
   claw gateway install
   claw gateway start
+elif ! jq -e --argjson settings "$settings" '. == (. * $settings)' <<<"$current" >/dev/null; then
+  claw gateway restart
 fi
 curl --noproxy '*' -fsS --retry 90 --retry-connrefused --retry-delay 2 --retry-max-time 180 --max-time 10 \
   "http://$workspace.incus:18789/readyz" | jq -e '.ready == true' >/dev/null ||
   fail 'OpenClaw did not start. Run openclaw gateway status in your workspace to check it.'
+
+message 'Checking your desktop connection…'
+user_service start openclaw-desktop.service ||
+  fail 'The desktop viewer could not start. Check that the workspace desktop is running and try again.'
+claw doctor --lint --only core/doctor/host-desktop --only cua-computer/driver-artifacts |
+  jq -e '.ok and .checksRun >= 2' >/dev/null ||
+  fail 'OpenClaw could not connect to the desktop. Check the workspace desktop and try again.'
+claw gateway call computer.status --params '{"probe":true}' --timeout 70000 --json |
+  jq -e '.available and (.computerUse.actions | index("screenshot") != null)' >/dev/null ||
+  fail 'OpenClaw could not see the screen. Try again after the workspace desktop starts.'
 
 message 'Preparing your private dashboard link…'
 # Keep the computer's login independent of OpenClaw's per-browser pairing.
@@ -277,5 +355,6 @@ print("https://" + host + local.path + "#" + urlencode(fragment, doseq=True))
 
 message 'Your OpenClaw dashboard is ready' \
   'Open the private link within 10 minutes and sign in. Bookmark the page after it opens.' \
+  'To see your screen, open Panels → Desktop and choose This computer.' \
   'For a new link, run this setup again.'
 printf '\n%s\n\nUsername: openclaw\nPassword: %s\n\n' "$link" "$password"
