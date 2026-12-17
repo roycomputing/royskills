@@ -149,7 +149,9 @@ as_roy=(sudo -Hu roy env "XDG_RUNTIME_DIR=$runtime" "DBUS_SESSION_BUS_ADDRESS=un
   PATH=/home/roy/.local/bin:/usr/local/bin:/usr/bin:/bin)
 claw() { guest "${as_roy[@]}" openclaw "$@"; }
 user_service() { guest "${as_roy[@]}" systemctl --user "$@"; }
-if ! guest "${as_roy[@]}" sh -c 'command -v openclaw' >/dev/null; then
+# Ubuntu's sh returns 127 for a missing command, which Incus reports as an execution error.
+if ! guest "${as_roy[@]}" sh -c 'command -v openclaw || exit 1' >/dev/null; then
+  message 'Installing OpenClaw…' 'This can take a few minutes.'
   guest "${as_roy[@]}" npm install --global --prefix /home/roy/.local --no-fund --no-audit openclaw@latest
 fi
 
