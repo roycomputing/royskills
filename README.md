@@ -10,6 +10,8 @@ Write skills against the provisioned environment. Both the host and its workspac
 
 Both environments include `curl`, `wget`, `git`, `jq`, `rg`, `rsync`, `tmux`, `build-essential`, and CMake. System Python at `/usr/bin/python3` has Textual and Rich for terminal interfaces, and `python3-venv` is installed. Use these tools directly. Install only the additional dependencies your skill needs.
 
+Every workspace also includes Google Chrome Stable, Node.js 26, npm, and a global installation of `playwright-cli`. The `roy` account has `cua-driver` in `~/.local/bin` and agent skills for both tools.
+
 | | Computer host | Workspace |
 | --- | --- | --- |
 | Scope | Manages the computer and its workspaces. The `roy` account can manage local containers with `incus`. | A persistent Incus system container with its own filesystem, packages, users, and systemd services. Use this target for software that belongs to one workspace. |
@@ -31,6 +33,12 @@ Place the entry point at `<skill-name>/index.sh`. Use 1–64 lowercase ASCII let
 The launcher passes either zero arguments or one JSON value as `$1`. Parse it with `jq` or Python and validate the fields your RoySkill needs. For example, a host-side RoySkill acting on one workspace can receive `{"workspaceName":"my-workspace"}`. Check that the RoySkill is on the host and that the named workspace exists before acting on it.
 
 Before making changes, tell the user which machine and software the RoySkill will modify and ask for confirmation. Run user-level setup as `roy` and use `sudo` for the individual operations that need it.
+
+## Using the workspace desktop
+
+KasmVNC and Cua Driver start automatically as `roy`. The Openbox desktop on X11 display `:1` is the same desktop the user sees in the dashboard.
+
+If the software you install could use the desktop, even indirectly through an agent or browser, run it as `roy` with `DISPLAY=:1` and `XAUTHORITY=/home/roy/.Xauthority`. For services, set both variables in the service configuration so they persist across restarts.
 
 ## Serving a website from a workspace
 
