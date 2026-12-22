@@ -285,12 +285,12 @@ session_url() {
   printf '%s/?session=%s' "$url" "$id"
 }
 if link=$(session_url); then
-  instructions='Then use this link to open your workspace chat. Choose a model marked Free.'
+  instructions='Use this link to open your workspace chat. Choose a model marked Free.'
 else
   link=$url
-  instructions='Then add /home/roy/workspace as a project.'
+  instructions='Open the link and add /home/roy/workspace as a project.'
 fi
 message 'Your OpenCode dashboard is ready' \
-  'Sign in by launching OpenCode from your RoyComputing workspace dashboard.' \
+  'Sign in with RoyComputing if prompted.' \
   "$instructions"
 printf '\n%s\n\n' "$link"

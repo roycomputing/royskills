@@ -123,13 +123,14 @@ guest() { incus exec "$target" --project default -T --cwd /home/roy -- "$@"; }
 guest true || fail "Could not reach $workspace. Start the workspace from the dashboard, then try again."
 uuid=$(incus config get "$target" volatile.uuid --project default)
 [[ $uuid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || fail "Could not read a valid Incus UUID for $workspace."
-label=openclaw-${uuid##*-}
+roy_unique_id=${uuid##*-}
+label=openclaw-$roy_unique_id
 hostname=$label.$domain
 url=https://$hostname
 
 confirm "Set up OpenClaw in workspace $workspace?" '' \
   "OpenClaw will start with this workspace and can see and control its desktop. Your computer will share the dashboard over HTTPS." \
-  '' "Anyone with access can control your workspace. Keep the link and login private." \
+  '' "Sign in with RoyComputing to open the dashboard. Anyone with access can control your workspace." \
   '' 'Click a button or use the arrow keys and press Enter.' || {
   status=$?
   [[ $status == 3 ]] || exit "$status"
@@ -182,6 +183,14 @@ units=$HOME/.config/systemd/user
 dropin=$units/openclaw-gateway.service.d
 private=$HOME/.local/share/roycomputing/openclaw-desktop
 mkdir -p "$dropin" "$private"
+
+# OpenClaw reads this file for both the gateway and the local CLI. Direct
+# loopback calls such as the desktop probe need their own password.
+if ! grep -qs '^OPENCLAW_GATEWAY_PASSWORD=' "$HOME/.openclaw/.env"; then
+  password=$(openssl rand -hex 32)
+  printf '\nOPENCLAW_GATEWAY_PASSWORD=%s\n' "$password" >> "$HOME/.openclaw/.env"
+fi
+
 # Classic VNC authentication uses exactly eight characters. OpenClaw reads
 # plain text and TigerVNC reads the encoded form of the same password.
 if [[ ! -s $private/password ]]; then
@@ -231,27 +240,32 @@ fi
 DESKTOP
 
 message 'Starting your dashboard…' 'This can take a few minutes.'
-# Caddy connects from the Incus bridge. Trust that address alone for forwarded client IPs.
+# Caddy connects from the Incus bridge. Only that address can assert the roy
+# identity. Grant admin to the verified session, leaving browser device grants
+# at OpenClaw's default operator scopes.
 bridge=$(incus profile device get local:default eth0 network --project default)
 cidr=$(incus network get "local:$bridge" ipv4.address --project default)
 proxy=$(python3 -c 'import ipaddress, sys; print(ipaddress.IPv4Interface(sys.argv[1]).ip)' "$cidr")
 settings=$(jq -n --arg url "$url" --arg proxy "$proxy" '{
   mode: "local", bind: "lan", port: 18789, publicOrigin: $url, trustedProxies: [$proxy],
-  auth: {mode: "token", allowTailscale: false, rateLimit: {maxAttempts: 10, windowMs: 60000, lockoutMs: 300000}},
+  auth: {
+    mode: "trusted-proxy", allowTailscale: false, identityScopes: {roy: ["operator.admin"]},
+    trustedProxy: {userHeader: "x-forwarded-user", allowUsers: ["roy"], allowLoopback: false,
+                   deviceAutoApprove: {enabled: true}}
+  },
   controlUi: {enabled: true, allowedOrigins: [$url], dangerouslyAllowHostHeaderOriginFallback: false,
               dangerouslyDisableDeviceAuth: false}
 }')
 current=$(claw config get gateway --json)
-jq -e '(.mode // "local") == "local" and (.auth.mode // "token") == "token" and
+jq -e '(.mode // "local") == "local" and ((.auth.mode // "token") == "token" or .auth.mode == "trusted-proxy") and
   (.port // 18789) == 18789 and (.tls.enabled != true) and (.tailscale.mode // "off") == "off"' \
   <<<"$current" >/dev/null || fail 'This workspace has custom OpenClaw gateway settings. Use a workspace with the default local gateway.'
-# OpenClaw skips the write when the effective settings already match.
 jq -n --argjson gateway "$settings" '{
   gateway: $gateway,
   desktop: {host: {enabled: true, managed: false, port: 15901,
     passwordFile: "/home/roy/.local/share/roycomputing/openclaw-desktop/password"}},
   plugins: {entries: {"cua-computer": {enabled: true}}}
-}' | claw config patch --stdin
+}' | claw config patch --stdin --replace-path gateway.auth
 if [[ $active == false ]]; then
   claw gateway install
   claw gateway start
@@ -273,22 +287,13 @@ claw gateway call computer.status --params '{"probe":true}' --timeout 70000 --js
   fail 'OpenClaw could not see the screen. Try again after the workspace desktop starts.'
 
 message 'Preparing your private dashboard link…'
-# Keep the computer's login independent of OpenClaw's per-browser pairing.
-login_dir=$HOME/.local/share/roycomputing
-(umask 077; mkdir -p "$login_dir")
-login=$login_dir/$label.password
-if [[ ! -e $login ]]; then
-  (umask 077; openssl rand -hex 16 > "$login")
-fi
-password=$(<"$login")
-[[ $password =~ ^[a-f0-9]{32}$ ]] || fail 'Could not read the dashboard password.'
-hash=$(printf '%s\n' "$password" | caddy hash-password)
-sudo bash -se -- "$label" "$hostname" "$workspace" "$uuid" "$hash" <<'CADDY'
+sudo bash -se -- "$label" "$hostname" "$workspace" "$uuid" "$roy_unique_id" <<'CADDY'
 set -euo pipefail
 label=$1
 hostname=$2
 workspace=$3
 uuid=$4
+roy_unique_id=$5
 dir=/etc/caddy/roycomputing.d
 site="$dir/$label.caddy"
 owner="# Managed by the OpenClaw RoySkill for workspace $uuid"
@@ -308,11 +313,24 @@ fi
 cat > "$scratch/site" <<SITE
 $owner
 $hostname {
-    basic_auth {
-        openclaw $5
+    # OpenClaw's service worker fetches navigations in same-origin mode.
+    # On a 401 with a challenge it retries as a real browser navigation,
+    # allowing roy-private to redirect to sign-in. No password is requested.
+    @worker {
+        method GET
+        header Sec-Fetch-Mode same-origin
+        header Sec-Fetch-Dest empty
     }
+    header @worker {
+        WWW-Authenticate "RoyComputing"
+        match status 401
+    }
+
+    import roy-private $roy_unique_id
     reverse_proxy $workspace.incus:18789 {
         header_up -Authorization
+        header_up -X-OpenClaw-Scopes
+        header_up X-Forwarded-User roy
     }
 }
 SITE
@@ -333,30 +351,11 @@ systemctl reload caddy
 trap 'rm -rf -- "$scratch"' EXIT
 CADDY
 
-code=$(curl --noproxy '*' -sS --max-time 10 -o /dev/null -w '%{http_code}' "$url/")
-[[ $code == 401 ]] || fail 'The dashboard did not ask for a login. Setup stopped.'
-printf 'user = "openclaw:%s"\n' "$password" |
-  curl --noproxy '*' -fsS --max-time 15 --config - "$url/readyz" |
-  jq -e '.ready == true' >/dev/null || fail 'The dashboard is still starting. Try again in a moment.'
-
-# Retarget only the two loopback destinations in OpenClaw's single-use browser handoff.
-# Keep credentials out of process arguments, HTTP requests and proxy logs.
-link=$(claw dashboard --json --browser-only | python3 -c '
-import json, sys
-from urllib.parse import parse_qs, urlencode, urlsplit
-
-data = json.load(sys.stdin)
-local = urlsplit(data["browserUrl"])
-fragment = parse_qs(local.fragment, keep_blank_values=True)
-if data.get("tokenIncluded") is not False or not fragment.get("bootstrapToken"):
-    sys.exit("OpenClaw did not provide a one-time link.")
-host = sys.argv[1]
-fragment["gatewayUrl"] = ["wss://" + host]
-print("https://" + host + local.path + "#" + urlencode(fragment, doseq=True))
-' "$hostname")
+response=$(curl --noproxy '*' -sS --max-time 10 -o /dev/null \
+  -w '%{http_code}%header{www-authenticate}' "$url/")
+[[ $response == 401 ]] || fail 'Could not verify RoyComputing sign-in for OpenClaw.'
 
 message 'Your OpenClaw dashboard is ready' \
-  'Open the private link within 10 minutes and sign in. Bookmark the page after it opens.' \
-  'To see your screen, open Panels → Desktop and choose This computer.' \
-  'For a new link, run this setup again.'
-printf '\n%s\n\nUsername: openclaw\nPassword: %s\n\n' "$link" "$password"
+  'Open the link and sign in with RoyComputing if prompted.' \
+  'To see your screen, open Panels → Desktop and choose This computer.'
+printf '\n%s\n\n' "$url"
