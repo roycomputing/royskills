@@ -42,17 +42,17 @@ If the software you install could use the desktop, even indirectly through an ag
 
 ## Serving a website from a workspace
 
-Royskills that publish a workspace website should run **on the host**. From there, use `incus exec` to set up the web service inside the selected workspace and configure Caddy on the host to serve it over HTTPS.
+RoySkills that publish a workspace website should run **on the host**. From there, use `incus exec` to set up the web service inside the selected workspace and configure Caddy on the host to serve it over HTTPS.
 
-For each website the RoySkill wants to make available (typically just one), a website subdomain of the form `<website-name>-<workspace-roy-unique-id>` must be generated, where `<website-name>` is the chosen human-readable public identifier (like "openclaw" or "my-first-website") and `<workspace-roy-unique-id>` is the last random group of the workspace's Incus `volatile.uuid` property.
+The workspace’s `roy_unique_id` is the last group of its Incus `volatile.uuid`, a sequence of 12 lowercase hexadecimal digits. For example, if `volatile.uuid` is `a3f8c2e1-7b4d-4e9a-8c1f-2d6b5a9e0f3c`, the `roy_unique_id` is `2d6b5a9e0f3c`.
 
-Therefore, each published website obtains a stable and unique subdomain that is unaffected by workspace name changes. The computer host can serve many different workspace websites because the `<workspace-roy-unique-id>` changes with each workspace, and within a single workspace many different services can be published because the `<website-name>` part changes with each service.
+Use `<website-name>-<roy_unique_id>` as the website’s subdomain. Choose a distinct short name such as `openclaw` or `my-first-website` for each website in the workspace. Different workspaces can reuse the same website name because each has its own `roy_unique_id`. Renaming a workspace leaves its `roy_unique_id` and website URLs unchanged.
 
-As a result, public URLs of published websites should be of the form `https://<chosen-subdomain>.<computer-domain>`, where `<computer-domain>` is equal to the `ROYCOMPUTING_COMPUTER_DOMAIN` env var, itself typically of the form `<computer-subdomain>.roycomputing.net`.
+The website URL is `https://<website-name>-<roy_unique_id>.<computer-domain>`. Use the value of `ROYCOMPUTING_COMPUTER_DOMAIN` for `<computer-domain>`.
 
-For each website the RoySkill wants to make available (typically just one), manage one site file at `/etc/caddy/roycomputing.d/<chosen-subdomain>.caddy`, where `<chosen-subdomain>` is of the form `<website-name>-<workspace-roy-unique-id>` like explained above. The host Caddyfile already imports this directory and configures wildcard TLS for the computer domain. Use `reverse_proxy` with the workspace’s Incus DNS name and the port the service listens on inside the workspace.
+Manage one site file per website at `/etc/caddy/roycomputing.d/<website-name>-<roy_unique_id>.caddy`. The host Caddyfile already imports this directory and configures wildcard TLS for the computer domain. Use `reverse_proxy` with the workspace’s Incus DNS name and the port the service listens on inside the workspace.
 
-For example, for a workspace named `a-neat-workspace` with Incus `volatile.uuid` of `a3f8c2e1-7b4d-4e9a-8c1f-2d6b5a9e0f3c` serving a website named `my-first-website` on port `8888`, write `my-first-website-2d6b5a9e0f3c.caddy` with the following content, substituting the value of `ROYCOMPUTING_COMPUTER_DOMAIN` for `<computer-domain>` when generating the file:
+For example, suppose `a-neat-workspace` has the `roy_unique_id` `2d6b5a9e0f3c` and serves `my-first-website` on port `8888`. Its site file is `my-first-website-2d6b5a9e0f3c.caddy`.
 
 ```caddyfile
 my-first-website-2d6b5a9e0f3c.<computer-domain> {
@@ -63,3 +63,24 @@ my-first-website-2d6b5a9e0f3c.<computer-domain> {
 In RoyComputing, workspaces in the Incus network run with port isolation enabled, meaning a workspace cannot communicate to another workspace laterally. It is therefore OK to have the web services bound to 0.0.0.0 in the workspaces, which makes it easy to target them via workspace name (`<name>.incus`) in Caddy configuration files.
 
 It's a good idea to validate the full configuration with `sudo caddy validate --config /etc/caddy/Caddyfile` before applying it with `sudo systemctl reload caddy`.
+
+## Making a workspace website private
+
+The example above lets anyone who knows the URL reach the application. For a personal dashboard or any other website intended only for the RoyComputing user assigned to the computer, **import `roy-private` before `reverse_proxy`**. RoyComputing already runs [roy-caddy-auth](https://github.com/roycomputing/roy-caddy-auth) on the host and defines this snippet in Caddy.
+
+Keep the same hostname and site file as above. Pass the same `roy_unique_id` used in the hostname (`2d6b5a9e0f3c` in this example) as the snippet’s only argument.
+
+```caddyfile
+my-first-website-2d6b5a9e0f3c.<computer-domain> {
+    import roy-private 2d6b5a9e0f3c
+    reverse_proxy a-neat-workspace.incus:8888
+}
+```
+
+The workspace dashboard identifies the website by its short name (`my-first-website`). Choose a stable name of 1–50 lowercase ASCII letters, digits or hyphens, starting and ending with a letter or digit. The login API derives the workspace’s `roy_unique_id` from Incus and checks that `<website-name>-<roy_unique_id>.caddy` exists. It relies on the RoySkill to include the import that protects the site.
+
+Sign-in starts from the RoyComputing workspace dashboard. After verifying the user’s access, RoyComputing issues a one-time ticket that the browser exchanges for a session cookie on the website. Caddy checks the session before forwarding requests to the application. The RoySkill only needs to configure the site. It can print a link to any page on the website, but must keep passwords and tickets out of URLs and terminal output. Sharing the link alone grants no access.
+
+- Reserve the exact paths `/_roy/login` and `/_roy/logout` for `roy-caddy-auth`. All other paths, including other paths under `/_roy/`, remain available to the application.
+- Leave browser sign-in to `roy-private`. If the application also requires a service password, see the [OpenCode RoySkill](install-opencode/index.sh) for an example of how Caddy supplies it to the upstream with `header_up` and how to restrict access to the site file.
+- After validating and reloading Caddy, check the website’s HTTPS URL without cookies. A protected page should return `401` without a `WWW-Authenticate` header. Opening the same page after signing in through the dashboard should reach the application.

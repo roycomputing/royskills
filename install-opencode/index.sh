@@ -123,13 +123,14 @@ guest() { incus exec "$target" --project default -T --cwd /home/roy -- "$@"; }
 guest true || fail "Could not reach $workspace. Start the workspace from the dashboard, then try again."
 uuid=$(incus config get "$target" volatile.uuid --project default)
 [[ $uuid =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || fail "Could not read a valid Incus UUID for $workspace."
-label=opencode-${uuid##*-}
+roy_unique_id=${uuid##*-}
+label=opencode-$roy_unique_id
 hostname=$label.$domain
 url=https://$hostname
 
 confirm "Set up OpenCode in workspace $workspace?" '' \
-  "We’ll install OpenCode if needed and start it with the workspace. Your computer will share the dashboard over HTTPS." \
-  '' "Anyone with the login can use this workspace. Keep it private." \
+  "We’ll install OpenCode if needed and start it with the workspace. Your computer will serve OpenCode over HTTPS." \
+  '' "You’ll sign in through your RoyComputing workspace dashboard." \
   '' 'Click a button or use the arrow keys and press Enter.' || {
   status=$?
   [[ $status == 3 ]] || exit "$status"
@@ -153,7 +154,8 @@ fi
 "$prefix/bin/opencode" --version
 INSTALL
 
-# Save a single password across relaunches. Only the service and the workspace owner need it.
+# OpenCode requires its own password on the workspace network. Keep it stable
+# across restarts so Caddy can authenticate to OpenCode on the browser's behalf.
 service=roy-opencode.service
 password=$(guest bash -se -- "$service" <<'SERVICE'
 set -eu
@@ -205,35 +207,31 @@ api() {
     curl --noproxy '*' -fsS --max-time 15 --config - "$@"
 }
 
-# Check the private API before routing traffic and again through the public sign-in gate.
-check_login() {
-  local endpoint=$1 code
-  code=$(curl --noproxy '*' -sS --retry 25 --retry-connrefused --retry-delay 1 --retry-max-time 45 \
-    --max-time 8 -o /dev/null -w '%{http_code}' "$endpoint/api/info")
-  [[ $code == 401 ]] || { message 'The dashboard did not require sign-in. Setup stopped.'; exit 1; }
-  api "$endpoint/api/info" | jq -e '.version | startswith("2.")' >/dev/null
-}
+# Check OpenCode directly before publishing the site.
 private="http://$workspace.incus:4096"
-check_login "$private"
+code=$(curl --noproxy '*' -sS --retry 25 --retry-connrefused --retry-delay 1 --retry-max-time 45 \
+  --max-time 8 -o /dev/null -w '%{http_code}' "$private/api/info")
+[[ $code == 401 ]] || fail 'OpenCode did not require a password on the workspace network.'
+api "$private/api/info" | jq -e '.version | startswith("2.")' >/dev/null
 
 message 'Preparing your private dashboard link…'
-# Require login even if the workspace is replaced or another program takes the port.
-hash=$(printf '%s\n' "$password" | caddy hash-password)
-sudo bash -se -- "$label" "$hostname" "$workspace" "$uuid" "$hash" <<'CADDY'
+# Pass the site on stdin to keep the encoded password out of command arguments
+# and sudo logs. Only root and Caddy need to read the resulting file.
+authorization=$(printf 'opencode:%s' "$password" | base64 -w0)
+owner="# Managed by the OpenCode RoySkill for workspace $uuid"
+sudo bash -c '
 set -euo pipefail
 label=$1
-hostname=$2
-workspace=$3
-uuid=$4
+owner=$2
 dir=/etc/caddy/roycomputing.d
 site="$dir/$label.caddy"
-owner="# Managed by the OpenCode RoySkill for workspace $uuid"
 
 # Use the same directory lock as workspace desktop provisioning.
 exec 8<"$dir"
 flock 8
 scratch=$(mktemp -d "$dir/.opencode-XXXXXXXX")
-trap 'rm -rf -- "$scratch"' EXIT
+cleanup() { rm -rf -- "$scratch"; }
+trap cleanup EXIT
 if [[ -e $site ]]; then
   if [[ $(head -n 1 "$site") != "$owner" ]]; then
     echo "Another site already uses $site." >&2
@@ -241,16 +239,7 @@ if [[ -e $site ]]; then
   fi
   cp -p "$site" "$scratch/original"
 fi
-cat > "$scratch/site" <<SITE
-$owner
-$hostname {
-    basic_auth {
-        opencode $5
-    }
-    reverse_proxy $workspace.incus:4096
-}
-SITE
-chmod 644 "$scratch/site"
+install -m 640 -g caddy /dev/stdin "$scratch/site"
 # Restore the previous route if validation or reload fails or setup is interrupted.
 restore_site() {
   if [[ -f $scratch/original ]]; then
@@ -258,20 +247,33 @@ restore_site() {
   else
     rm -f "$site"
   fi
-  rm -rf -- "$scratch"
+  cleanup
 }
 trap restore_site EXIT
 mv -fT "$scratch/site" "$site"
 caddy validate --config /etc/caddy/Caddyfile
 systemctl reload caddy
-trap 'rm -rf -- "$scratch"' EXIT
-CADDY
+trap cleanup EXIT
+' bash "$label" "$owner" <<SITE
+$owner
+$hostname {
+    import roy-private $roy_unique_id
+    reverse_proxy $workspace.incus:4096 {
+        header_up Authorization "Basic $authorization"
+        header_down -WWW-Authenticate
+    }
+}
+SITE
 
-check_login "$url"
-# OpenCode 2 routes sessions by the unpadded base64url of the browser's server origin.
+# Without a Roy session, the public site must reject the request without
+# prompting the browser for OpenCode credentials.
+response=$(curl --noproxy '*' -sS --max-time 15 -o /dev/null \
+  -w '%{http_code}%header{www-authenticate}' "$url/api/info")
+[[ $response == 401 ]] || fail 'Could not verify RoyComputing sign-in for OpenCode.'
+
 # Reuse the latest workspace conversation or create an empty one without sending a prompt.
 session_url() {
-  local sessions id server
+  local sessions id
   sessions=$(api "$private/api/session?directory=/home/roy/workspace&archived=false&parentID=null&order=desc&limit=1") || return 1
   if jq -e '.data == []' <<<"$sessions" >/dev/null; then
     id=$(api "$private/api/session" --json '{"location":{"directory":"/home/roy/workspace"}}' |
@@ -280,17 +282,15 @@ session_url() {
     id=$(jq -er '.data[0].id' <<<"$sessions") || return 1
   fi
   [[ $id =~ ^ses_[a-zA-Z0-9_-]+$ ]] || return 1
-  server=$(printf '%s' "$url" | base64 -w0 | tr '+/' '-_' | tr -d '=') || return 1
-  printf '%s/server/%s/session/%s' "$url" "$server" "$id"
+  printf '%s/?session=%s' "$url" "$id"
 }
 if link=$(session_url); then
-  instructions='Open the link and sign in to start chatting. Choose a model marked Free.'
+  instructions='Then use this link to open your workspace chat. Choose a model marked Free.'
 else
   link=$url
-  instructions='Open the link, sign in and add /home/roy/workspace as a project.'
+  instructions='Then add /home/roy/workspace as a project.'
 fi
 message 'Your OpenCode dashboard is ready' \
-  "$instructions" \
-  'Open this tile again to see the same login.'
-# Keep the URL and password on their own lines for copying in narrow terminals.
-printf '\n%s\n\nUsername: opencode\nPassword: %s\n\n' "$link" "$password"
+  'Sign in by launching OpenCode from your RoyComputing workspace dashboard.' \
+  "$instructions"
+printf '\n%s\n\n' "$link"
