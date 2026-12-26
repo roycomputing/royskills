@@ -224,11 +224,15 @@ set -euo pipefail
 label=$1
 owner=$2
 dir=/etc/caddy/roycomputing.d
-site="$dir/$label.caddy"
+site="$dir/$label.private.caddy"
 
 # Use the same directory lock as workspace desktop provisioning.
 exec 8<"$dir"
 flock 8
+if [[ -e "$dir/$label.caddy" ]]; then
+  echo "Another site already uses this hostname." >&2
+  exit 1
+fi
 scratch=$(mktemp -d "$dir/.opencode-XXXXXXXX")
 cleanup() { rm -rf -- "$scratch"; }
 trap cleanup EXIT
@@ -265,7 +269,7 @@ $hostname {
 }
 SITE
 
-# Without a Roy session, the public site must reject the request without
+# Without a Roy session, Caddy must reject the request without
 # prompting the browser for OpenCode credentials.
 response=$(curl --noproxy '*' -sS --max-time 15 -o /dev/null \
   -w '%{http_code}%header{www-authenticate}' "$url/api/info")

@@ -295,12 +295,16 @@ workspace=$3
 uuid=$4
 roy_unique_id=$5
 dir=/etc/caddy/roycomputing.d
-site="$dir/$label.caddy"
+site="$dir/$label.private.caddy"
 owner="# Managed by the OpenClaw RoySkill for workspace $uuid"
 
 # Use the same directory lock as workspace desktop provisioning.
 exec 8<"$dir"
 flock 8
+if [[ -e "$dir/$label.caddy" ]]; then
+  echo "Another site already uses this hostname." >&2
+  exit 1
+fi
 scratch=$(mktemp -d "$dir/.openclaw-XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 if [[ -e $site ]]; then
